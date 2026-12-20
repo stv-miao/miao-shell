@@ -1,0 +1,133 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+
+/**
+ * 建立 SSH 连接。
+ * @param {object} cfg - { id, host, port, username, password, cols, rows }
+ */
+export function sshConnect(cfg) {
+  return invoke("ssh_connect", cfg);
+}
+
+/**
+ * 测试连接：仅做 TCP 连接 + 密码认证，不开启 shell。
+ * 成功 resolve，失败 reject（错误消息为字符串）。
+ */
+export function sshTest(cfg) {
+  return invoke("ssh_test", cfg);
+}
+
+/** 向终端写入按键数据（Uint8Array） */
+export function sshWrite(id, data) {
+  return invoke("ssh_write", { id, data: Array.from(data) });
+}
+
+/** 通知后端终端窗口尺寸变化 */
+export function sshResize(id, cols, rows) {
+  return invoke("ssh_resize", { id, cols, rows });
+}
+
+/** 断开会话 */
+export function sshDisconnect(id) {
+  return invoke("ssh_disconnect", { id });
+}
+
+/** 查询已信任指纹；无记录返回 null */
+export function sshHostKeyGet(host, port) {
+  return invoke("ssh_host_key_get", { host, port });
+}
+
+/**
+ * 探测服务器公钥指纹（不认证、不建 shell），返回 { algorithm, fingerprint }。
+ */
+export function sshHostKeyProbe(host, port) {
+  return invoke("ssh_host_key_probe", { host, port });
+}
+
+/** 信任主机公钥指纹，写入 known_hosts */
+export function sshHostKeyTrust(host, port, algorithm, fingerprint) {
+  return invoke("ssh_host_key_trust", { host, port, algorithm, fingerprint });
+}
+
+/** 取消对主机的信任，从 known_hosts 移除 */
+export function sshHostKeyRemove(host, port) {
+  return invoke("ssh_host_key_remove", { host, port });
+}
+
+/** 列出远程目录内容，返回 [{ name, kind, size, permissions, modified }] */
+export function sftpList(id, path) {
+  return invoke("sftp_list", { id, path });
+}
+
+/** 获取远程起始目录 */
+export function sftpHome(id) {
+  return invoke("sftp_home", { id });
+}
+
+/**
+ * 批量上传本地文件/文件夹到远程目录（目录会递归上传）。
+ * @param {string} id - 会话 id
+ * @param {string[]} paths - 本地文件/文件夹绝对路径
+ * @param {string} remoteDir - 远程目标目录
+ * @returns {Promise<Array<{name:string, ok:boolean, error:string|null}>>}
+ */
+export function sftpUpload(id, paths, remoteDir) {
+  return invoke("sftp_upload", { id, paths, remoteDir });
+}
+
+/** 重命名远程文件或目录 */
+export function sftpRename(id, oldPath, newPath) {
+  return invoke("sftp_rename", { id, oldPath, newPath });
+}
+
+/** 删除远程文件或空目录（isDir=true 时按目录删除） */
+export function sftpRemove(id, path, isDir) {
+  return invoke("sftp_remove", { id, path, isDir });
+}
+
+/**
+ * 下载远程文件或目录到本地目录（目录会递归下载）。
+ * @param {string} id - 会话 id
+ * @param {string} remotePath - 远程文件或目录绝对路径
+ * @param {string} localDir - 本地保存目录
+ * @param {boolean} isDir - 目标是否为目录
+ * @param {string} taskId - 任务 id，用于关联 `sftp://download-progress` 进度事件
+ * @returns {Promise<Array<{name:string, ok:boolean, error:string|null}>>}
+ */
+export function sftpDownload(id, remotePath, localDir, isDir, taskId) {
+  return invoke("sftp_download", { id, remotePath, localDir, isDir, taskId });
+}
+
+/** 监听下载进度，返回取消监听的函数。payload: { id, name, transferred, total } */
+export function onDownloadProgress(handler) {
+  return listen("sftp://download-progress", (event) => handler(event.payload));
+}
+
+/** 加密明文密码（后端用 MAC 作盐 + AES-GCM），返回 `v1.<base64>` 密文 */
+export function cryptoEncrypt(plaintext) {
+  return invoke("crypto_encrypt", { plaintext });
+}
+
+/** 解密密码密文；非密文格式原样返回（兼容历史明文） */
+export function cryptoDecrypt(payload) {
+  return invoke("crypto_decrypt", { payload });
+}
+
+/**
+ * 监听某个会话的终端输出。
+ * 返回取消监听的函数。
+ */
+export function onOutput(id, handler) {
+  return listen("ssh://output", (event) => {
+    if (event.payload?.id === id && event.payload?.data) {
+      handler(new Uint8Array(event.payload.data));
+    }
+  });
+}
+
+/** 监听某个会话的关闭事件。返回取消监听的函数。 */
+export function onClosed(id, handler) {
+  return listen("ssh://closed", (event) => {
+    if (event.payload?.id === id) handler();
+  });
+}
