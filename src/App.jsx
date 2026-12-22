@@ -16,12 +16,34 @@ import SettingsModal from "./components/SettingsModal.jsx";
 import HostKeyModal from "./components/HostKeyModal.jsx";
 import DownloadPanel from "./components/DownloadPanel.jsx";
 import { setHostKeyConfirmHandler } from "./lib/hostKeyConfirm.js";
-import { sftpDownload, onDownloadProgress } from "./lib/ssh.js";
+import {
+  sftpDownload,
+  onDownloadProgress,
+  editorResolveConflict,
+  onEditorSaved,
+  onEditorConflict,
+  onEditorError,
+} from "./lib/ssh.js";
 import "./App.css";
 
+/**
+ * 应用根组件：全局状态中枢与整体布局。
+ *
+ * 职责：
+ * - 持有所有跨组件共享状态：会话列表、打开的标签、设置、面板尺寸、下载任务。
+ * - 把状态与回调分发给各子组件（Toolbar / SessionTree / TerminalArea / 文件区等）。
+ * - 集中处理三类持久化：会话、设置、面板尺寸、下载历史（均存 localStorage）。
+ * - 作为“胶水层”协调主机密钥确认（Promise 式）、拖放上传、下载进度事件。
+ *
+ * 关键设计：
+ * - 标签的对外 API 通过 tabApiMap ref 收集，父组件借此调用子标签的 connect/
+ *   disconnect/fit/applySettings，无需把状态反向提升到每个 TerminalTab。
+ * - 会话密码异步解密，加载完成前禁止持久化，避免空数组覆盖磁盘数据。
+ */
 const DOWNLOAD_HISTORY_KEY = "miao-shell-downloads";
 
-/** 只持久化已完成记录；进行中的任务重启后无意义 */
+/** 读取持久化下载历史：只保留已完成记录，进行中的任务重启后已失效 */
+
 function loadDownloadHistory() {
   try {
     const raw = localStorage.getItem(DOWNLOAD_HISTORY_KEY);
@@ -167,6 +189,42 @@ export default function App() {
     };
   }, []);
 
+  // 外部编辑器事件：保存回写成功后刷新文件列表并提示；
+  // 冲突时让用户选择覆盖或放弃，交由后端继续/终止回写。
+  useEffect(() => {
+    let disposers = [];
+    let disposed = false;
+    Promise.all([
+      onEditorSaved((p) => {
+        if (disposed) return;
+        setFileRefresh((v) => v + 1);
+        setStatus(`已保存：${p?.remotePath?.split("/").pop() || "远程文件"}`);
+      }),
+      onEditorError((p) => {
+        if (disposed) return;
+        setStatus(`回写失败：${p?.error || "未知错误"}`);
+      }),
+      onEditorConflict((p) => {
+        if (disposed) return;
+        const name = p?.remotePath?.split("/").pop() || "远程文件";
+        const overwrite = window.confirm(
+          `「${name}」在编辑期间已被他人修改。\n\n点击「确定」用本地内容覆盖远程，点击「取消」放弃本次本地改动。`
+        );
+        editorResolveConflict(p.id, overwrite).catch((e) =>
+          setStatus(`冲突处理失败：${typeof e === "string" ? e : String(e)}`)
+        );
+        setStatus(overwrite ? `已覆盖远程：${name}` : `已放弃本地改动：${name}`);
+      }),
+    ]).then((fns) => {
+      if (disposed) fns.forEach((fn) => fn?.());
+      else disposers = fns;
+    });
+    return () => {
+      disposed = true;
+      disposers.forEach((fn) => fn?.());
+    };
+  }, []);
+
   // 持久化已完成的下载记录（最多 50 条）。
   // 进度事件会频繁触发 downloads 变化，比较内容避免重复写盘。
   const historyJsonRef = useRef(null);
@@ -183,6 +241,9 @@ export default function App() {
     }
   }, [downloads]);
 
+  // 标签 API 注册表：key=tab.uid，value=TerminalTab 通过 register 暴露的方法集
+  // （connect/disconnect/fit/applySettings/getSize/isConnected/sendQuickCommand 等）。
+  // 父组件用它跨层级驱动标签，避免把大量状态塞进 props。
   const tabApiMap = useRef({});
   const tabRefs = useCallback((uid, api) => {
     tabApiMap.current[uid] = api;
@@ -249,6 +310,11 @@ export default function App() {
     onUploaded: () => setFileRefresh((v) => v + 1),
   });
 
+  /**
+   * 打开会话标签：同一会话重复打开时只激活已有标签，不重复建连。
+   * 注意 sessionRefId（会话记录 id）与 sessionId（本次连接的运行时 id）是两个概念——
+   * 每次打开标签都生成新的 sessionId，便于重连时区分旧连接。
+   */
   const openTab = (session) => {
     const existing = tabs.find((t) => t.sessionRefId === session.id);
     if (existing) {
@@ -274,6 +340,8 @@ export default function App() {
     setActiveTabId(uid);
   };
 
+  // 关闭标签：先断开连接、清 API 注册表，再移除标签；
+  // 若关的是激活标签，自动切到最后一个，无标签时状态归位到「就绪」
   const closeTab = (uid) => {
     const api = tabApiMap.current[uid];
     if (api?.isConnected()) api.disconnect();
@@ -352,7 +420,8 @@ export default function App() {
     if (activeTab) tabApiMap.current[activeTab.uid]?.disconnect();
   };
 
-  // 面板/标签变化会改变终端容器尺寸，DOM 更新后重新 fit。
+  // 面板/标签/窗口尺寸变化会改变终端容器大小，
+  // 在 DOM 更新后用 requestAnimationFrame 触发所有标签重新 fit，并同步激活标签的行列数。
   useEffect(() => {
     const raf = requestAnimationFrame(() => {
       Object.values(tabApiMap.current).forEach((api) => api?.fit?.());

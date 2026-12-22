@@ -5,17 +5,21 @@ const STORAGE_KEY = "miao-shell-sessions";
 // 密码字段：内存 state 中恒为明文；持久化时用 passwordEnc 存密文，明文 password 绝不落盘。
 const PASSWORD_ENC = "passwordEnc";
 
-const DEFAULT_SESSIONS = [
-  {
-    id: "default-prod",
-    group: "我的服务器",
-    name: "生产环境",
-    host: "",
-    port: 22,
-    username: "root",
-    password: "",
-  },
-];
+// 示例会话仅用于开发调试：生产构建（import.meta.env.DEV === false）时为空数组，
+// Vite 会在构建期静态替换并 tree-shake 掉整段示例数据，发布包中不再携带测试连接。
+const DEFAULT_SESSIONS = import.meta.env.DEV
+  ? [
+      {
+        id: "default-prod",
+        group: "我的服务器",
+        name: "生产环境",
+        host: "",
+        port: 22,
+        username: "root",
+        password: "",
+      },
+    ]
+  : [];
 
 /**
  * 读取会话列表（异步）：把落盘的 passwordEnc 解密为内存中的 password。

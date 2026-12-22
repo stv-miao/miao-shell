@@ -34,6 +34,14 @@ pub struct SftpEntry {
     pub modified: i64,
 }
 
+/// 远程文件签名，用于外部编辑器回写前的冲突检测。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteStat {
+    pub size: u64,
+    /// Unix 时间戳（秒）
+    pub modified: i64,
+}
+
 /// 单个文件上传结果，供前端汇总展示。
 #[derive(Debug, Clone, Serialize)]
 pub struct UploadResult {
@@ -135,12 +143,23 @@ impl client::Handler for ClientHandler {
     }
 }
 
+/// 空闲保活间隔：连接静默 30 秒即发送 SSH keepalive 探测。
+/// 防止 NAT/防火墙因空闲回收连接——这正是"窗口放一段时间后按键无响应"的根因：
+/// 链路已被中间设备断开，但本端未察觉，按键写进了一个死通道。
+/// 连续 3 次无响应（约 90 秒）后 russh 判定连接死亡并关闭，触发 ssh://closed，
+/// 前端据此把状态置为已断开，用户可重试而非对着假连接继续按键。
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
 /// 统一的客户端配置，连接与测试连接共用，避免两处行为漂移。
 fn client_config() -> Arc<Config> {
     Arc::new(Config {
         // None = 禁用空闲超时。注意 Some(0) 会被内部实现当作 sleep(0)，
         // 导致握手未完成就触发 InactivityTimeout（连接失败的真实原因）。
         inactivity_timeout: None,
+        // 启用 keepalive：空闲 30 秒探测，最多 3 次无应答即断开。
+        // keepalive_max 默认即为 3，这里显式写出以免将来默认值变化。
+        keepalive_interval: Some(KEEPALIVE_INTERVAL),
+        keepalive_max: 3,
         // 其余算法保持 russh 默认集合（含完整 SAFE_KEX_ORDER）。
         // 不要手动精简 kex 列表：ext-info-c 是扩展标记而非交换算法，
         // 且只留单一算法会显著降低与不同 SSH 服务器的兼容性。
@@ -406,6 +425,47 @@ impl SshSession {
         Ok(results)
     }
 
+    /// 读取远程单个文件的签名（大小 + 修改时间秒），用于外部编辑器回写前的冲突检测。
+    /// 文件不存在时返回 Err，调用方据此区分「被删除」与「被改动」。
+    pub async fn sftp_stat(&self, remote: &str) -> Result<RemoteStat, String> {
+        let sftp = self.open_sftp().await?;
+        let result = sftp
+            .metadata(remote)
+            .await
+            .map(|meta| RemoteStat {
+                size: meta.len(),
+                modified: meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+            })
+            .map_err(|e| format!("读取远程文件信息失败: {e}"));
+        let _ = sftp.close().await;
+        result
+    }
+
+    /// 把单个本地文件精确写回指定的远程路径（不经过目录拼接）。
+    /// 供外部编辑器回写使用：远程路径打开时已确定，必须原样写回。
+    /// 回写前记录远程权限，写完后恢复，避免 sftp.create 的默认权限
+    /// 覆盖原文件的可执行位或权限收紧（如 0644 → 0600）。
+    pub async fn sftp_write_file(&self, local: &Path, remote: &str) -> Result<(), String> {
+        let sftp = self.open_sftp().await?;
+        let original_perms = sftp.metadata(remote).await.ok().map(|m| m.permissions);
+        let result = upload_one(&sftp, &local.to_string_lossy(), remote).await;
+        if result.is_ok() {
+            if let Some(Some(perms)) = original_perms {
+                let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+                attrs.permissions = Some(perms);
+                // 权限恢复失败不影响回写成功本身，仅记录失败
+                let _ = sftp.set_metadata(remote, attrs).await;
+            }
+        }
+        let _ = sftp.close().await;
+        result
+    }
+
     /// 重命名远程文件或目录。
     pub async fn sftp_rename(&self, old_path: &str, new_path: &str) -> Result<(), String> {
         let sftp = self.open_sftp().await?;
@@ -475,7 +535,7 @@ impl SshSession {
 /// 远程路径可能来自用户输入，也可能来自服务端返回的目录项，均不可信。
 /// 同时按 Unix(`/`) 与 Windows(`\`) 分隔符取最后一段，并拒绝 `.`、`..`、
 /// 空字节、盘符前缀，防止 `../` 越界写入与解压时的 Zip Slip。
-fn sanitize_remote_name(raw: &str) -> Result<String, String> {
+pub(crate) fn sanitize_remote_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim_end_matches(['/', '\\']);
     let last = trimmed
         .rsplit(['/', '\\'])

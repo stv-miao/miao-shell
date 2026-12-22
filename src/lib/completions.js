@@ -1,12 +1,11 @@
 /**
- * 命令提示：静态词库 + 本地历史 + 前缀匹配。
+ * 命令提示：静态词库 + 用户自定义命令 + 前缀匹配。
  *
  * 设计要点：
  * - 提示只做「本地前缀匹配」，不解释 shell 语义，不接触远端状态。
- * - 词库每条命令自带中文描述 desc 与可选参数说明 args，浮层里分两行显示；
- *   历史命令若命中词库同样带描述与参数说明。
- * - 历史命令含敏感信息的可能性（如带 token 的 curl），仅在本地 localStorage，
- *   不上传、不进入会话配置；如需清理可在设置里删除（后续扩展）。
+ * - 词库每条命令自带中文描述 desc 与可选参数说明 args，浮层里分两行显示。
+ * - 候选只来自内置词库与用户自定义命令，不纳入历史命令（历史仍会被记录，
+ *   但不进入提示浮层）。
  * - 行缓冲追踪只覆盖「可打印单字符 + Backspace」，其余按键（方向键、Ctrl 组合、
  *   粘贴）一律清空缓冲，避免与远端 shell 的真实输入行失配后给出错误候选。
  */
@@ -231,22 +230,23 @@ export function pushHistory(command) {
 /**
  * 根据当前输入行给出候选。
  * 返回 [{ value, source, desc, args }]，
- * source 为 "custom"（用户自定义）| "history" | "builtin"，
+ * source 为 "custom"（用户自定义）| "builtin"，
  * desc 为中文描述、args 为参数说明（无说明时为空串）。
  * 自定义命令优先于内置词库：同名命令以用户填写的描述为准。
+ * 历史命令不参与提示。
  */
 export function getSuggestions(lineBuffer, customCommands = []) {
   const prefix = String(lineBuffer || "").trimStart();
   if (!prefix) return [];
 
-  const hist = loadHistory();
   const customMap = new Map();
   for (const c of Array.isArray(customCommands) ? customCommands : []) {
     if (c && typeof c.command === "string" && c.command.trim()) {
       customMap.set(c.command.trim(), typeof c.desc === "string" ? c.desc.trim() : "");
     }
   }
-  const pool = new Set([...BUILTIN_MAP.keys(), ...customMap.keys(), ...hist]);
+  // 候选池只含内置词库 + 用户自定义命令，不纳入历史命令
+  const pool = new Set([...BUILTIN_MAP.keys(), ...customMap.keys()]);
   const matched = [];
   for (const value of pool) {
     if (value === prefix || !value.startsWith(prefix)) continue;
@@ -254,13 +254,13 @@ export function getSuggestions(lineBuffer, customCommands = []) {
     const meta = BUILTIN_MAP.get(value);
     matched.push({
       value,
-      source: isCustom ? "custom" : hist.includes(value) ? "history" : "builtin",
+      source: isCustom ? "custom" : "builtin",
       desc: isCustom ? customMap.get(value) : meta?.desc || "",
       args: isCustom ? "" : meta?.args || "",
     });
   }
-  // 自定义 > 历史 > 内置；同类短候选优先，其次字典序
-  const rank = { custom: 0, history: 1, builtin: 2 };
+  // 自定义 > 内置；同类短候选优先，其次字典序
+  const rank = { custom: 0, builtin: 1 };
   matched.sort((a, b) => {
     if (a.source !== b.source) return rank[a.source] - rank[b.source];
     return a.value.length - b.value.length || a.value.localeCompare(b.value);

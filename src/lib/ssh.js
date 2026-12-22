@@ -75,6 +75,52 @@ export function sftpUpload(id, paths, remoteDir) {
   return invoke("sftp_upload", { id, paths, remoteDir });
 }
 
+/**
+ * 外部编辑器：下载远程文件到临时目录并用本机程序打开，后台自动回写保存。
+ * @param {string} id 会话 id
+ * @param {string} remotePath 远程文件绝对路径
+ * @param {string} editorPath 打开程序路径，空串表示系统记事本
+ * @returns {Promise<{id,sessionId,remotePath,localPath,paused}>} 编辑会话信息
+ */
+export function editorOpenFile(id, remotePath, editorPath) {
+  return invoke("editor_open_file", { id, remotePath, editorPath });
+}
+
+/** 列出所有编辑中的外部编辑器会话 */
+export function editorList() {
+  return invoke("editor_list");
+}
+
+/** 关闭一个编辑会话（放弃回写并清理临时文件） */
+export function editorClose(editId) {
+  return invoke("editor_close", { editId });
+}
+
+/** 冲突决策：overwrite=true 用本地覆盖远程，false 放弃本地改动 */
+export function editorResolveConflict(editId, overwrite) {
+  return invoke("editor_resolve_conflict", { editId, overwrite });
+}
+
+/** 监听回写成功。payload: { id, sessionId, remotePath } */
+export function onEditorSaved(handler) {
+  return listen("editor://saved", (event) => handler(event.payload));
+}
+
+/** 监听冲突。payload: { id, sessionId, remotePath, localPath } */
+export function onEditorConflict(handler) {
+  return listen("editor://conflict", (event) => handler(event.payload));
+}
+
+/** 监听回写错误。payload: { id, error } */
+export function onEditorError(handler) {
+  return listen("editor://error", (event) => handler(event.payload));
+}
+
+/** 监听会话关闭（含保存后任务结束）。payload: { id, sessionId } */
+export function onEditorClosed(handler) {
+  return listen("editor://closed", (event) => handler(event.payload));
+}
+
 /** 重命名远程文件或目录 */
 export function sftpRename(id, oldPath, newPath) {
   return invoke("sftp_rename", { id, oldPath, newPath });
@@ -111,6 +157,15 @@ export function cryptoEncrypt(plaintext) {
 /** 解密密码密文；非密文格式原样返回（兼容历史明文） */
 export function cryptoDecrypt(payload) {
   return invoke("crypto_decrypt", { payload });
+}
+
+/**
+ * AI 助手：把自然语言转换成一条 shell 命令（由后端代理调用 LLM API）。
+ * @param {object} cfg - { baseUrl, apiKey, model, prompt, cwd }
+ * @returns {Promise<string>} 生成的命令文本
+ */
+export function aiGenerateCommand(cfg) {
+  return invoke("ai_generate_command", cfg);
 }
 
 /**

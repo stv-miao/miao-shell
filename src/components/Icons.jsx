@@ -1,7 +1,11 @@
 /**
  * 统一的内联 SVG 图标集。
- * 使用 currentColor 继承文字颜色，尺寸通过 size 参数控制，保持视觉一致。
+ * - 每个图标都是无状态函数组件，接受可选的 size 参数（默认各图标不同）。
+ * - 使用 currentColor 继承文字颜色，因此图标会随主题/DOM 颜色自动变化。
+ * - 所有图标共用 base() 生成的公共属性（24 视图框、描边风格），保持视觉一致。
+ * - 下列图标均为纯声明式 SVG，无需逐个注释。
  */
+/** 生成所有图标共用的 SVG 属性：统一线宽、圆角端点、无填充的描边风格 */
 const base = (size) => ({
   width: size,
   height: size,
@@ -147,5 +151,13 @@ export const IconInfo = ({ size = 15 }) => (
   <svg {...base(size)}>
     <circle cx="12" cy="12" r="9" />
     <path d="M12 11v5M12 7.8v.2" />
+  </svg>
+);
+
+/** 智能助手（火花/星光） */
+export const IconSparkle = ({ size = 15 }) => (
+  <svg {...base(size)}>
+    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
+    <path d="M19 16l.7 1.8L21.5 18.5l-1.8.7L19 21l-.7-1.8-1.8-.7 1.8-.7z" />
   </svg>
 );

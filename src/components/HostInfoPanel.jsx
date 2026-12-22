@@ -26,7 +26,14 @@ async function copyText(text) {
 
 /**
  * 左栏下半部分：当前连接主机的信息。
- * 目前展示主机地址等基础字段，后续可在此扩展 CPU / 内存 / 系统版本等指标。
+ *
+ * 展示会话配置里的地址 / 端口 / 用户，以及终端实时上报的当前目录 cwd。
+ * 提供「复制 IP」按钮，复制成功后短暂显示「已复制」反馈。
+ * 系统 / CPU / 内存等指标为后续扩展点，目前仅占位提示。
+ *
+ * @param tab       当前标签对象（取 tab.config 作为数据源）
+ * @param connected 是否已连接，决定右上角徽章状态
+ * @param cwd       终端当前工作目录（由 OSC 1337 上报）
  */
 export default function HostInfoPanel({ tab, connected, cwd }) {
   const info = tab?.config;
@@ -41,6 +48,7 @@ export default function HostInfoPanel({ tab, connected, cwd }) {
   const handleCopyIp = async () => {
     if (!info?.host || !(await copyText(info.host))) return;
     setCopied(true);
+    // 1.5 秒后自动把「已复制」恢复成「复制」；切换主机时也会重置（见上方 effect）
     clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => setCopied(false), 1500);
   };

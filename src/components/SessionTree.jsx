@@ -1,6 +1,21 @@
 import { useEffect, useRef, useState } from "react";
 import { IconPlus, IconFolder, IconChevronDown, IconChevronRight, IconServer, IconPlay, IconClose, IconEdit } from "./Icons.jsx";
 
+/**
+ * 左侧会话管理树：按 group 分组展示所有已保存的 SSH 会话。
+ *
+ * 交互：
+ * - 双击会话 → 连接；单击分组标题 → 折叠/展开。
+ * - 右键会话 → 弹出上下文菜单（连接 / 编辑 / 删除），菜单会钳制在视口内。
+ * - 菜单在点击别处或按 Esc 时关闭（见下方 effect）。
+ *
+ * @param sessions         会话数组，每项含 { id, name, group, username, host, ... }
+ * @param activeId         当前激活会话 id（用于高亮）
+ * @param onConnectSession 连接指定会话
+ * @param onEdit           编辑指定会话
+ * @param onDelete         删除指定会话（传 id）
+ * @param onNew            新建会话
+ */
 export default function SessionTree({ sessions, activeId, onConnectSession, onEdit, onDelete, onNew }) {
   const [collapsed, setCollapsed] = useState({});
   const [menu, setMenu] = useState(null);
@@ -23,7 +38,7 @@ export default function SessionTree({ sessions, activeId, onConnectSession, onEd
     };
   }, [menu]);
 
-  // 按 group 分组
+  // 按 group 字段把会话归入各组，缺省归入「未分组」
   const groups = sessions.reduce((acc, s) => {
     const g = s.group || "未分组";
     (acc[g] ||= []).push(s);
@@ -40,6 +55,7 @@ export default function SessionTree({ sessions, activeId, onConnectSession, onEd
       }
     : undefined;
 
+  // 菜单操作时按 id 找回对应会话，避免闭包捕获到过期的会话对象
   const menuSession = menu ? sessions.find((s) => s.id === menu.id) : null;
 
   return (

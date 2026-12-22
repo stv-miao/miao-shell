@@ -1,13 +1,22 @@
 /**
  * 主机密钥确认弹窗：首次信任 / 指纹变更（疑似 MITM）两种形态。
- * 受控组件：由 App 层持有 request（含 resolve），决策后回调 onDecision。
+ *
+ * 采用 Promise 式确认模式：App 层发起 connects 时若遇未知/变更密钥，
+ * 会创建一个带 resolve 的 request 交给本组件，并 await 用户决策。
+ * 本组件只负责展示信息并收集决策——
+ * - 点「信任」→ resolve(true) 继续连接（变更场景会覆盖旧指纹）
+ * - 点「取消」→ resolve(false) 中止连接（fail-closed，绝不静默放行）
+ * 决策后调 onDecision 让 App 清理 request。
+ *
+ * @param request    { info, resolve }，为 null 时不渲染
+ * @param onDecision 决策完成回调（用于清除 App 层的 request 状态）
  */
 import { IconAlert, IconServer } from "./Icons.jsx";
 
 export default function HostKeyModal({ request, onDecision }) {
   if (!request) return null;
   const { info, resolve } = request;
-  const isChanged = info.kind === "changed";
+  const isChanged = info.kind === "changed"; // changed=指纹变更警告，否则=首次信任
 
   const decide = (accept) => {
     resolve(accept);

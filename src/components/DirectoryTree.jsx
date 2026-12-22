@@ -4,12 +4,19 @@ import { IconFolder, IconChevronRight, IconChevronDown, IconRefresh } from "./Ic
 
 /**
  * 目录结构树：从根目录 "/" 开始，按层级懒加载子目录。
+ *
+ * 核心行为：
  * - 点击箭头展开/折叠；展开时才请求子目录，避免一次性拉取整棵树的开销。
  * - cwd（终端当前工作目录）变化时，自动展开其所有祖先节点并高亮，
  *   实现"目录结构跟随用户命令位置"的效果。
- * -  clicking a node sets the browse path for the file list panel.
+ * - 点击节点会把该路径作为浏览目标通知父组件（更新文件列表）。
+ * - 每个节点带 data-drop-* 属性，供拖放文件上传定位目标目录（见 useFileDrop）。
+ *
+ * 性能设计：childrenCache 缓存已加载目录，重复展开不再请求；
+ * 所有异步结果用 cancelled 标志防护会话切换导致的竞态。
  */
 
+/** 拼接远程路径：根目录下直接拼，其余用 / 分隔 */
 function joinPath(parent, name) {
   if (parent === "/") return `/${name}`;
   return `${parent}/${name}`;
@@ -31,6 +38,7 @@ function ancestorsOf(path) {
 function TreeNode({ node, depth, expanded, onToggle, onSelect, cwd }) {
   const hasChildren = node.kind === "dir";
   const isExpanded = expanded.has(node.path);
+  // 三种高亮态：当前所在目录、当前目录的祖先（用路径前缀判断）、普通节点
   const isCurrent = cwd === node.path;
   const isAncestor = cwd && cwd.startsWith(node.path + "/");
 
@@ -48,6 +56,7 @@ function TreeNode({ node, depth, expanded, onToggle, onSelect, cwd }) {
           className={`dir-caret ${hasChildren ? "" : "placeholder"}`}
           onClick={(e) => {
             if (!hasChildren) return;
+            // 阻止冒泡：箭头点击只负责展开/折叠，不应触发节点整体的 onSelect
             e.stopPropagation();
             onToggle(node);
           }}
@@ -78,6 +87,7 @@ function TreeNode({ node, depth, expanded, onToggle, onSelect, cwd }) {
 
 export default function DirectoryTree({ sessionId, connected, cwd, onNavigate }) {
   const [root, setRoot] = useState({ name: "/", path: "/", kind: "dir", children: [] });
+  // expanded 存已展开节点的 path 集合；childrenCache 存已加载目录的子目录列表，避免重复请求
   const [expanded, setExpanded] = useState(() => new Set(["/"]));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -137,6 +147,7 @@ export default function DirectoryTree({ sessionId, connected, cwd, onNavigate })
       if (childrenCache.has(node.path)) return;
       try {
         const dirs = await loadChildren(node.path);
+        // 同时更新缓存和树：缓存供后续展开复用，树用于实际渲染
         setChildrenCache((prev) => new Map(prev).set(node.path, dirs));
         setRoot((prev) => attachChildren(prev, node.path, dirs));
       } catch (e) {
@@ -153,6 +164,7 @@ export default function DirectoryTree({ sessionId, connected, cwd, onNavigate })
     if (chain.length <= 1) return; // 仅 "/" 无需处理
     let cancelled = false;
     (async () => {
+      // 只加载祖先链上尚未缓存的目录，已缓存的直接复用
       const newPaths = chain.filter((p) => !childrenCache.has(p));
       if (newPaths.length) {
         try {

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { IconClose, IconSettings, IconDownload, IconFolder, IconTerminal, IconPlus, IconTrash, IconInfo } from "./Icons.jsx";
+import { IconClose, IconSettings, IconDownload, IconFolder, IconTerminal, IconPlus, IconTrash, IconInfo, IconSparkle } from "./Icons.jsx";
 import {
   THEMES,
   CUSTOM_THEME_ID,
@@ -8,17 +8,35 @@ import {
   DEFAULT_CUSTOM_THEME,
   getTheme,
   FONT_OPTIONS,
+  SESSION_TIMEOUT_OPTIONS,
   getSystemDownloadDir,
   newCommandId,
+  newAiModelId,
 } from "../lib/settings.js";
 
+/**
+ * 设置弹窗：左侧导航 + 右侧内容区的分栏结构。
+ *
+ * 五个设置页：常规（主题/会话有效期/字体）、常用命令、智能助手、下载、关于。
+ * 全部设置项通过 onChange 即时写回 App 层 settings 并持久化（无独立“保存”按钮）。
+ *
+ * 编辑态设计：常用命令/AI 模型表格用 editingCell 记录正在编辑的单元格，
+ * 字段值则在每次 input 时直接写入 settings——实时写入可避免失焦与删除按钮之间的闭包竞态。
+ *
+ * @param open     弹窗是否显示
+ * @param settings 当前设置对象
+ * @param onChange 设置更新回调（接收完整的新 settings 对象）
+ * @param onClose  关闭弹窗
+ */
 const SECTIONS = [
   { key: "general", label: "常规", Icon: IconSettings },
   { key: "commands", label: "常用命令", Icon: IconTerminal },
+  { key: "assistant", label: "智能助手", Icon: IconSparkle },
   { key: "download", label: "下载", Icon: IconDownload },
   { key: "about", label: "关于", Icon: IconInfo },
 ];
 
+/** 「关于」页展示的功能亮点清单 */
 const ABOUT_FEATURES = [
   "多标签终端：双击会话连接，多台服务器同时在线，切换互不干扰",
   "文件管理：通过 SFTP 浏览远程目录，支持上传、下载与拖拽上传",
@@ -42,16 +60,19 @@ export default function SettingsModal({ open, settings, onChange, onClose }) {
 
   if (!open) return null;
 
+  /** 局部更新设置：合并补丁后整体回传，由 App 层负责持久化 */
   const update = (patch) => onChange({ ...settings, ...patch });
 
   const commands = Array.isArray(settings.customCommands) ? settings.customCommands : [];
 
   // 自定义主题：基于某套预设派生，未覆盖的颜色跟随基础主题
   const customTheme = settings.customTheme || DEFAULT_CUSTOM_THEME;
+  // customResolved：把自定义配色覆盖到基础预设后的最终主题，用于色块预览
   const customResolved = getTheme(CUSTOM_THEME_ID, settings);
   const updateCustom = (patch) => update({ customTheme: { ...customTheme, ...patch } });
   const updateCustomColor = (key, value) =>
     update({ customTheme: { ...customTheme, colors: { ...customTheme.colors, [key]: value } } });
+  // 还原某个颜色覆盖：删掉该 key 后，它自动跟随基础预设的颜色
   const clearCustomColor = (key) => {
     const colors = { ...customTheme.colors };
     delete colors[key];
@@ -69,6 +90,7 @@ export default function SettingsModal({ open, settings, onChange, onClose }) {
     });
   };
 
+  // 添加命令后立即进入“命令”单元格的编辑态，减少一次点击
   const addCommand = () => {
     const cmd = { id: newCommandId(), command: "", desc: "" };
     update({ customCommands: [...commands, cmd] });
@@ -107,6 +129,40 @@ export default function SettingsModal({ open, settings, onChange, onClose }) {
     );
   };
 
+  // ---- 智能助手：AI 模型列表 ----
+  // 接口地址按 OpenAI 兼容格式设计：云端（DeepSeek/智谱等）与本地 Ollama 共用一套配置。
+  const models = Array.isArray(settings.aiModels) ? settings.aiModels : [];
+  // 字段实时写入 settings（与自定义命令一致，避免失焦/删除的闭包竞态）
+  const changeAiModel = (model, field, value) => {
+    update({ aiModels: models.map((m) => (m.id === model.id ? { ...m, [field]: value } : m)) });
+  };
+  const addAiModel = () => {
+    // 名称需唯一：加载时按名称去重，重名会导致后添加的模型被丢弃
+    let n = models.length + 1;
+    while (models.some((m) => m.name === `新模型 ${n}`)) n += 1;
+    const model = {
+      id: newAiModelId(),
+      name: `新模型 ${n}`,
+      baseUrl: "",
+      apiKey: "",
+      model: "",
+    };
+    update({
+      aiModels: [...models, model],
+      aiActiveModelId: settings.aiActiveModelId || model.id,
+    });
+  };
+  const removeAiModel = (id) => {
+    const next = models.filter((m) => m.id !== id);
+    update({
+      aiModels: next,
+      // 删除当前选用项时回退到第一个，避免 aiActiveModelId 指向已删除模型（悬空 id）
+      aiActiveModelId:
+        settings.aiActiveModelId === id ? (next.length ? next[0].id : "") : settings.aiActiveModelId,
+    });
+  };
+  const selectAiModel = (id) => update({ aiActiveModelId: id });
+
   // 下载位置展示值：用户设置优先，否则用系统默认
   const shownDir = settings.downloadDir || systemDir;
 
@@ -114,6 +170,20 @@ export default function SettingsModal({ open, settings, onChange, onClose }) {
     try {
       const selected = await openDialog({ directory: true, multiple: false, title: "选择下载保存位置" });
       if (selected) update({ downloadDir: selected });
+    } catch {
+      // 用户取消或对话框失败，保持原值
+    }
+  };
+
+  // 选择外部编辑器可执行文件；留空表示使用系统记事本
+  const pickEditorPath = async () => {
+    try {
+      const selected = await openDialog({
+        multiple: false,
+        title: "选择打开远程文件的程序",
+        filters: [{ name: "可执行程序", extensions: ["exe"] }],
+      });
+      if (selected) update({ editorPath: selected });
     } catch {
       // 用户取消或对话框失败，保持原值
     }
@@ -224,6 +294,52 @@ export default function SettingsModal({ open, settings, onChange, onClose }) {
                 </div>
 
                 <div className="settings-field">
+                  <div className="settings-field-label">会话有效期</div>
+                  <div className="settings-field-desc">
+                    无任何按键操作超过此时长后自动断开连接（远端持续有输出不算操作；任意按键会重新计时）
+                  </div>
+                  <select
+                    className="settings-select"
+                    value={settings.sessionTimeout ?? 0}
+                    onChange={(e) => update({ sessionTimeout: Number(e.target.value) })}
+                  >
+                    {SESSION_TIMEOUT_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="settings-field">
+                  <div className="settings-field-label">文件打开方式</div>
+                  <div className="settings-field-desc">
+                    远程文件右键「打开」时使用的本机程序（如 Notepad++）。留空则使用系统记事本
+                  </div>
+                  <div className="download-dir-row">
+                    <input
+                      type="text"
+                      className="editor-path-input"
+                      value={settings.editorPath || ""}
+                      placeholder="留空使用系统记事本"
+                      title={settings.editorPath || ""}
+                      onChange={(e) => update({ editorPath: e.target.value })}
+                    />
+                    <button type="button" className="tool-btn pick-dir" onClick={pickEditorPath}>
+                      <IconFolder size={12} /> 选择程序
+                    </button>
+                    {settings.editorPath && (
+                      <button
+                        type="button"
+                        className="tool-btn"
+                        title="恢复为系统记事本"
+                        onClick={() => update({ editorPath: "" })}
+                      >
+                        恢复默认
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="settings-field">
                   <div className="settings-field-label">字体</div>
                   <div className="settings-field-desc">仅作用于终端文字</div>
                   <div className="settings-font-row">
@@ -251,6 +367,104 @@ export default function SettingsModal({ open, settings, onChange, onClose }) {
                       />
                       <span>px</span>
                     </div>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {section === "assistant" && (
+              <>
+                <div className="settings-group-title">智能助手</div>
+
+                <div className="settings-field">
+                  <div className="settings-field-label">开启智能助手</div>
+                  <div className="settings-field-desc">
+                    关闭后助手入口不可用。模型可添加多个，但同一时间只能选用其中一个。
+                    <br />当前仅完成配置准备，尚未接入实际调用。
+                  </div>
+                  <label className="settings-checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={settings.aiEnabled}
+                      onChange={(e) => update({ aiEnabled: e.target.checked })}
+                    />
+                    <span>启用智能助手</span>
+                  </label>
+                </div>
+
+                <div className="settings-field">
+                  <div className="settings-field-label">AI 模型</div>
+                  <div className="settings-field-desc">
+                    点击「选用」设为当前模型（单选）。接口地址填 OpenAI 兼容的 base URL，
+                    例如 DeepSeek 为 https://api.deepseek.com/v1；本地 Ollama 可填 http://localhost:11434/v1。
+                  </div>
+                  <div className="cmd-table ai-model-table">
+                    <div className="cmd-table-head ai-model-head">
+                      <span>选用</span>
+                      <span>名称</span>
+                      <span>接口地址 (base URL)</span>
+                      <span>模型 ID</span>
+                      <span>API Key</span>
+                      <span />
+                    </div>
+                    <div className="cmd-table-body">
+                      {models.length === 0 ? (
+                        <div className="cmd-empty">还没有 AI 模型，点击下方「添加模型」开始。</div>
+                      ) : (
+                        models.map((model) => (
+                          <div className="cmd-table-row ai-model-row" key={model.id}>
+                            <label className="ai-model-select" title="选用该模型">
+                              <input
+                                type="radio"
+                                name="ai-active-model"
+                                checked={settings.aiActiveModelId === model.id}
+                                onChange={() => selectAiModel(model.id)}
+                              />
+                            </label>
+                            <input
+                              className="ai-model-cell"
+                              value={model.name}
+                              placeholder="模型名称"
+                              onChange={(e) => changeAiModel(model, "name", e.target.value)}
+                            />
+                            <input
+                              className="ai-model-cell"
+                              value={model.baseUrl}
+                              placeholder="https://api.deepseek.com/v1"
+                              onChange={(e) => changeAiModel(model, "baseUrl", e.target.value)}
+                            />
+                            <input
+                              className="ai-model-cell"
+                              value={model.model}
+                              placeholder="deepseek-chat"
+                              onChange={(e) => changeAiModel(model, "model", e.target.value)}
+                            />
+                            <input
+                              className="ai-model-cell"
+                              type="password"
+                              value={model.apiKey}
+                              placeholder="本地模型可留空"
+                              autoComplete="off"
+                              onChange={(e) => changeAiModel(model, "apiKey", e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="icon-btn cmd-remove"
+                              title="删除该模型"
+                              onClick={() => removeAiModel(model.id)}
+                            >
+                              <IconTrash size={13} />
+                            </button>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                  <div className="cmd-table-footer">
+                    <button type="button" className="tool-btn" onClick={addAiModel}>
+                      <IconPlus size={13} /> 添加模型
+                    </button>
+                    <span className="cmd-count">共 {models.length} 个</span>
                   </div>
                 </div>
               </>

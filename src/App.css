@@ -420,6 +420,24 @@ svg { display: block; flex-shrink: 0; }
   font-size: 11px; color: var(--text-faint);
 }
 
+/* 终端右上角：智能助手悬浮入口（位于常用命令按钮下方） */
+.ai-assistant-launch { position: absolute; top: 44px; right: 14px; z-index: 30; }
+.ai-assistant-toggle {
+  display: flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; padding: 0;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  color: var(--accent);
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+  transition: background var(--transition), transform var(--transition);
+}
+.ai-assistant-toggle:hover {
+  background: var(--accent-soft);
+  transform: scale(1.04);
+}
+
 /* 终端滚动条：比全局(9px)更纤细，颜色跟随主题，三套主题下都协调。
    xterm 的 viewport 用原生 overflow-y:scroll，故用 webkit 伪元素覆盖。
    用 !important 压过全局规则；thumb 需显式清掉全局的 border/background-clip，
@@ -786,6 +804,122 @@ svg { display: block; flex-shrink: 0; }
 .btn-test:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-primary { background: var(--accent); color: #fff; border-color: var(--accent) !important; }
 .btn-primary:hover { background: var(--accent-hover); }
+.btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* ============ 智能助手对话框（右下角非模态浮层） ============ */
+/* 不铺遮罩、不拦截终端点击：用户可在助手与命令窗口之间来回操作。
+   z-index 低于模态弹窗(200)，打开设置等模态框时会被正常盖住。 */
+.ai-dock {
+  position: fixed;
+  right: 18px;
+  bottom: 64px;
+  z-index: 150;
+  /* 只淡入不位移：拖动时用 getBoundingClientRect 计算坐标，transform 会干扰定位 */
+  animation: ai-dock-in 0.18s ease-out;
+}
+@keyframes ai-dock-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+/* 标题栏作为拖拽手柄：抓手光标 + 禁止触摸滚动，pointer 事件覆盖整条标题栏 */
+.ai-drag-handle { cursor: grab; user-select: none; touch-action: none; }
+.ai-drag-handle:active { cursor: grabbing; }
+.ai-modal {
+  width: 720px;
+  max-width: calc(100vw - 36px);
+  max-height: calc(100vh - 80px);
+  box-shadow: 0 18px 54px rgba(0, 0, 0, 0.55);
+  /* 覆盖基类 modal-in 的 transform：拖动时用 getBoundingClientRect 取坐标，位移动画会干扰 */
+  animation: ai-dock-in 0.18s ease-out;
+}
+.ai-modal-title { display: inline-flex; align-items: center; gap: 7px; color: var(--accent); }
+.ai-modal-body { gap: 13px; overflow: auto; min-height: 0; }
+/* 错误提示位常驻：高度固定，长文本（如 429 的 JSON）内部省略/滚动，浮层不被撑高 */
+.ai-error-slot { flex: 0 0 40px; height: 40px; display: flex; align-items: stretch; overflow: hidden; }
+.ai-error-slot > .modal-error {
+  flex: 1; min-width: 0; overflow: auto; white-space: nowrap;
+  align-items: center;
+}
+.ai-prompt-input {
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  outline: none;
+  resize: vertical;
+  min-height: 64px;
+  font-family: inherit;
+  transition: border-color var(--transition), box-shadow var(--transition);
+}
+.ai-prompt-input::placeholder { color: var(--text-faint); }
+.ai-prompt-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.ai-prompt-input:disabled { opacity: 0.6; }
+.ai-model-line {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 11px; color: var(--text-faint);
+  min-height: 16px;
+}
+.ai-model-label { color: var(--text-dim); }
+.ai-model-name {
+  color: var(--accent);
+  padding: 2px 8px;
+  border: 1px solid var(--accent-border);
+  border-radius: 10px;
+  background: var(--accent-soft);
+}
+.ai-cwd {
+  margin-left: auto;
+  max-width: 320px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: "Cascadia Code", Consolas, monospace;
+}
+/* 命令区常驻预留：固定高度，生成前后/长命令都不撑高浮层，内容在内部滚动 */
+.ai-result-slot { flex: 0 0 104px; height: 104px; display: flex; flex-direction: column; overflow: hidden; }
+.ai-result-placeholder {
+  flex: 1; display: flex; align-items: center; justify-content: center;
+  border: 1px dashed var(--border); border-radius: var(--radius-sm);
+  font-size: 11px; color: var(--text-faint);
+}
+.ai-result { display: flex; flex-direction: column; gap: 8px; min-height: 0; flex: 1; }
+.ai-result-head { font-size: 11px; font-weight: 600; color: var(--text-dim); }
+.ai-result-head span { font-weight: 400; color: var(--text-faint); }
+.ai-command {
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-terminal);
+  color: var(--text);
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  flex: 1; min-height: 0; overflow: auto;
+}
+.ai-spinner {
+  width: 13px; height: 13px;
+  border: 2px solid rgba(255, 255, 255, 0.4);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+.ai-danger-ack {
+  display: flex; align-items: center; gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: rgba(240, 97, 109, 0.08);
+  color: var(--danger);
+  font-size: 12px;
+  cursor: pointer;
+}
+.ai-danger-ack input { accent-color: var(--danger); }
+.ai-modal-footer { flex-wrap: wrap; }
 
 /* ============ 文件拖放上传 ============ */
 /* 拖拽经过的目标节点高亮（由 useFileDrop 动态添加 .drop-target） */
@@ -859,7 +993,8 @@ svg { display: block; flex-shrink: 0; }
 }
 @keyframes modal-backdrop-in { from { opacity: 0; } to { opacity: 1; } }
 .settings-dialog {
-  width: 820px; max-width: calc(100vw - 40px);
+  width: 1200px; min-width: 1200px;
+  height: 800px; min-height: 800px; max-width: calc(100vw - 40px);
   max-height: calc(100vh - 80px);
   display: flex; flex-direction: column;
   background: var(--bg-panel);
@@ -893,7 +1028,8 @@ svg { display: block; flex-shrink: 0; }
 }
 .settings-nav-item:hover { background: var(--bg-hover); color: var(--text); }
 .settings-nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.settings-content { flex: 1; padding: 22px 24px; overflow: auto; }
+/* min-height:0 是 flex 子项可收缩的关键：否则 overflow:auto 失效，内容会把弹框撑高 */
+.settings-content { flex: 1; min-height: 0; padding: 22px 24px; overflow-y: auto; overflow-x: hidden; }
 .settings-group-title { font-size: 15px; font-weight: 600; margin-bottom: 22px; }
 .settings-field { margin-bottom: 26px; }
 .settings-field-label { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
@@ -948,6 +1084,14 @@ svg { display: block; flex-shrink: 0; }
   background: var(--bg-input); color: var(--text); font-size: 12px;
 }
 .settings-select:focus { outline: none; border-color: var(--accent); }
+/* 文件打开方式输入框：与 .settings-select 视觉对齐（高度/描边/底色/字号） */
+.editor-path-input {
+  flex: 1; min-width: 0; height: 34px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-input); color: var(--text); font-size: 12px;
+}
+.editor-path-input:focus { outline: none; border-color: var(--accent); }
+.editor-path-input::placeholder { color: var(--text-faint); }
 .settings-size { display: flex; align-items: center; gap: 6px; }
 .settings-size input {
   width: 62px; height: 34px; padding: 0 8px;
@@ -1102,6 +1246,8 @@ svg { display: block; flex-shrink: 0; }
   margin-top: 5px; font-size: 10px; color: var(--text-faint);
 }
 .download-item-meta span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 时间列固定为 yyyy-mm-dd hh:MM:ss，不被目录路径挤压换行 */
+.download-item-meta span:last-child { flex-shrink: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .download-progress { margin-top: 8px; }
 .download-bar { height: 5px; border-radius: 3px; background: var(--bg-active); overflow: hidden; }
 .download-bar-fill {
@@ -1148,7 +1294,8 @@ svg { display: block; flex-shrink: 0; }
   padding: 0 10px;
   border-right: 1px solid var(--border-subtle);
 }
-.cmd-table-body { max-height: 280px; overflow: auto; }
+/* 表格数量多时内部滚动，不再撑高弹框；表头在 body 外，滚动时保持固定 */
+.cmd-table-body { max-height: 280px; overflow-y: auto; overflow-x: hidden; }
 .cmd-table-row { min-height: 34px; border-bottom: 1px solid var(--border-subtle); }
 .cmd-table-row:last-child { border-bottom: none; }
 .cmd-table-row:hover { background: var(--bg-hover); }
@@ -1184,6 +1331,30 @@ svg { display: block; flex-shrink: 0; }
 }
 .cmd-table-footer .tool-btn:hover { background: var(--accent); color: #fff; }
 .cmd-count { font-size: 11px; color: var(--text-faint); }
+
+/* ============ 智能助手：AI 模型表格 ============ */
+.ai-model-table .ai-model-head,
+.ai-model-table .ai-model-row {
+  grid-template-columns: 56px minmax(0, 0.9fr) minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1.1fr) 34px;
+}
+/* 表头「选用」两字需占满一行，去掉通用表头的左右 padding 并禁止换行 */
+.ai-model-head > span:first-child {
+  justify-content: center;
+  padding: 0;
+  white-space: nowrap;
+}
+.ai-model-select {
+  display: flex; align-items: center; justify-content: center;
+  border-right: 1px solid var(--border-subtle); cursor: pointer;
+}
+.ai-model-select input { width: 14px; height: 14px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.ai-model-cell {
+  min-width: 0; height: 34px; padding: 0 8px;
+  border: 0; border-right: 1px solid var(--border-subtle);
+  background: transparent; color: var(--text); font-size: 11px;
+}
+.ai-model-cell:focus { outline: none; background: var(--bg-hover); }
+.ai-model-cell::placeholder { color: var(--text-faint); }
 
 /* ============ 文件操作弹框（重命名 / 删除 / 上传） ============ */
 .file-dialog { width: var(--dialog-width); }

@@ -1,12 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { sftpList, sftpUpload, sftpRename, sftpRemove } from "../lib/ssh.js";
+import { sftpList, sftpUpload, sftpRename, sftpRemove, editorOpenFile } from "../lib/ssh.js";
 import { getSystemDownloadDir } from "../lib/settings.js";
 import {
   IconFolder, IconRefresh, IconChevronRight, IconClose,
   IconCopy, IconEdit, IconTrash, IconUpload, IconDownload, IconCheck, IconAlert,
 } from "./Icons.jsx";
 
+/**
+ * SFTP 文件浏览器：展示当前远程目录内容，并提供完整的右键操作。
+ *
+ * 支持的操作：刷新、复制路径、重命名、删除、上传（文件/目录）、下载（可确认保存位置）。
+ * 每个文件行和表格空白区都带 data-drop-* 属性，供 useFileDrop 实现拖放上传定位。
+ *
+ * 状态组织：多个互不相同的弹框各自用一个 state 对象表示（renameState/deleteState/
+ * uploadOpen/downloadState），避免用一个枚举 state 承载不同结构的数据。
+ * busy 统一锁住所有破坏性操作，防止并发点击。
+ *
+ * @param sessionId      当前 SSH 会话 id
+ * @param connected      是否已连接
+ * @param path           当前浏览路径（由终端 cwd 或目录树点击驱动）
+ * @param onNavigate     切换浏览路径
+ * @param refreshToken   外部递增此值可强制刷新列表（如上传完成后）
+ * @param settings       全局设置（下载目录、下载确认开关等）
+ * @param onStartDownload 发起下载，交给 App 层统一管理任务与进度
+ */
+/** Unix 秒数 → YYYY/MM/DD HH:MM */
 function formatTime(secs) {
   if (!secs) return "";
   const d = new Date(secs * 1000);
@@ -14,6 +33,7 @@ function formatTime(secs) {
   return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** 字节数 → 易读单位；目录不显示大小 */
 function formatSize(bytes, isDir) {
   if (isDir) return "";
   if (bytes < 1024) return `${bytes} B`;
@@ -85,6 +105,7 @@ function Breadcrumbs({ path, onNavigate }) {
 const CONTEXT_ITEMS = [
   { key: "refresh", label: "刷新", Icon: IconRefresh },
   { key: "copyPath", label: "复制路径", Icon: IconCopy },
+  { key: "open", label: "打开文件", Icon: IconEdit, needsTarget: true, fileOnly: true },
   { key: "rename", label: "重命名", Icon: IconEdit, needsTarget: true },
   { key: "delete", label: "删除", Icon: IconTrash, danger: true, needsTarget: true },
   { key: "upload", label: "上传", Icon: IconUpload },
@@ -92,8 +113,8 @@ const CONTEXT_ITEMS = [
 ];
 
 /**
- * 右下右侧：当前目录下的所有文件和文件夹。
- * path 由外部（终端 cwd 或目录树点击）驱动。
+ * 右键菜单项定义。needsTarget=true 的项在「列表空白处右键」时禁用，
+ * 因为它们需要具体的文件/目录作为操作对象。
  */
 export default function FileBrowser({ sessionId, connected, path, onNavigate, refreshToken = 0, settings, onStartDownload }) {
   const [entries, setEntries] = useState([]);
@@ -102,6 +123,8 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
   // menu 既可来自某一行（带 name/kind），也可来自列表空白处（blank=true）
   const [menu, setMenu] = useState(null); // { x, y, name?, kind?, blank? }
   const [renameState, setRenameState] = useState(null); // { name, value }
+  // 每次打开重命名递增，仅用于触发一次 focus+select；输入时 value 变化不会改变它
+  const [renameOpenToken, setRenameOpenToken] = useState(0);
   const [deleteState, setDeleteState] = useState(null); // { name, kind }
   const [uploadOpen, setUploadOpen] = useState(false);
   const [downloadState, setDownloadState] = useState(null); // { name, kind, remotePath, dir }
@@ -117,13 +140,15 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
     return () => clearTimeout(t);
   }, [notice]);
 
-  // 重命名弹框打开时聚焦输入框并全选
+  // 仅在打开重命名弹框时聚焦并全选一次。
+  // 关键：依赖 renameOpenToken 而非 renameState——后者在每次键入时都会因
+  // value 变化而重建，导致 select() 反复触发、刚输入的字符被反复全选覆盖。
   useEffect(() => {
-    if (renameState) {
+    if (renameOpenToken > 0) {
       renameInputRef.current?.focus();
       renameInputRef.current?.select();
     }
-  }, [renameState]);
+  }, [renameOpenToken]);
 
   // 右键菜单在面板外点击 / Esc 时关闭
   useEffect(() => {
@@ -140,6 +165,7 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
     };
   }, [menu]);
 
+  /** 拉取当前目录内容；会话/连接/路径任一缺失时直接跳过 */
   const load = useCallback(async () => {
     if (!sessionId || !connected || !path) return;
     setLoading(true);
@@ -182,8 +208,17 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
     } else if (key === "copyPath") {
       const ok = await copyText(fullPath);
       setNotice({ ok, text: ok ? "路径已复制" : "复制失败" });
+    } else if (key === "open") {
+      try {
+        const info = await editorOpenFile(sessionId, fullPath, settings?.editorPath || "");
+        const name = (info?.localPath || fullPath).split(/[\\/]/).pop();
+        setNotice({ ok: true, text: `已打开：${name}（保存后自动回写远程）` });
+      } catch (e) {
+        setNotice({ ok: false, text: typeof e === "string" ? e : e?.message || "打开文件失败" });
+      }
     } else if (key === "rename") {
       setRenameState({ name: item.name, value: item.name });
+      setRenameOpenToken((n) => n + 1);
     } else if (key === "delete") {
       setDeleteState({ name: item.name, kind: item.kind });
     } else if (key === "upload") {
@@ -216,6 +251,7 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
     onStartDownload?.({ name, kind, remotePath, dir });
   };
 
+  /** 执行重命名：名称没变或为空则直接关闭，避免无意义的远端请求 */
   const doRename = async () => {
     const newName = renameState?.value.trim();
     if (!newName || newName === renameState.name) {
@@ -239,6 +275,7 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
     }
   };
 
+  /** 执行删除：is_dir 由条目的 kind 决定（后端只支持空目录删除） */
   const doDelete = async () => {
     if (!deleteState) return;
     setBusy(true);
@@ -255,6 +292,10 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
     }
   };
 
+  /**
+   * 选择并上传：directory=false 选文件，true 选文件夹（递归上传）。
+   * 汇总成功/失败数量后提示；只要有成功项就刷新列表。
+   */
   const doUpload = async (directory) => {
     setUploadOpen(false);
     setBusy(true);
@@ -335,6 +376,7 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
                 data-drop-kind={entry.kind === "dir" ? "dir" : "file"}
                 onContextMenu={(e) => {
                   e.preventDefault();
+                  // 阻止冒泡：行内右键不应触发表格空白区的右键（否则菜单会被 blank 版覆盖）
                   e.stopPropagation();
                   setMenu({ x: e.clientX, y: e.clientY, name: entry.name, kind: entry.kind, blank: false });
                 }}
@@ -346,6 +388,7 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
                 <span className="col-size">{formatSize(entry.size, entry.kind === "dir")}</span>
                 <span className="col-time">{formatTime(entry.modified)}</span>
                 <span className="col-perm">{entry.permissions}</span>
+                {/* 注意：后端 SftpEntry 暂未提供 owner 字段，此处显示占位值 */}
                 <span className="col-owner">{entry.owner ?? "root:root"}</span>
               </div>
             ))}
@@ -364,14 +407,17 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
             top: Math.max(4, Math.min(menu.y, window.innerHeight - 260)),
           }}
         >
-          {CONTEXT_ITEMS.map(({ key, label, Icon, danger, needsTarget }) => {
-            const disabled = needsTarget && menu.blank;
+          {CONTEXT_ITEMS.map(({ key, label, Icon, danger, needsTarget, fileOnly }) => {
+            const disabled = (needsTarget && menu.blank) || (fileOnly && menu.kind !== "file");
+            const title = fileOnly && menu.kind !== "file"
+              ? "仅支持打开普通文件"
+              : disabled ? "请先选中一个文件或文件夹" : undefined;
             return (
               <button
                 key={key}
                 className={danger ? "danger" : ""}
                 disabled={disabled}
-                title={disabled ? "请先选中一个文件或文件夹" : undefined}
+                title={title}
                 onClick={() => handleAction(key)}
               >
                 <Icon size={12} /> {label}

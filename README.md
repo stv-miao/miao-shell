@@ -64,6 +64,17 @@ src-tauri/src/
 
 > 实现说明：Tauri 2 接管系统拖放并提供文件真实路径（`onDragDropEvent`），前端用鼠标物理坐标定位拖拽目标节点；后端 `sftp_upload` 用 `russh-sftp` 分块写入远程文件。
 
+## 外部编辑器打开远程文件
+
+在文件列表右键某个文件 →「打开文件」：后端通过 SFTP 把文件下载到**程序目录下的 `tmp/`**（按会话与时间戳隔离，集中管理），再用本机程序打开。程序路径在「设置 → 常规 → 文件打开方式」指定，留空则用系统记事本。
+
+- **自动回写**：编辑保存后约 1 秒内自动写回远程原路径（轮询本地文件签名，连续两轮稳定才上传，避免读到半截文件）；关闭编辑器时做一次最终同步。回写会保留远程文件原有权限。
+- **冲突保护**：若打开期间远程文件被他人改动，回写前会弹窗提示，由用户选择覆盖或放弃本地改动，绝不静默覆盖。
+- **Notepad++ / VS Code 优化**：检测到这两个程序时自动追加 `-multiInst -nosession` / `--wait` 参数，让进程生命周期与编辑会话绑定；其它编辑器由轮询驱动回写。
+- **生命周期**：断开 SSH 连接或退出应用时结束所有编辑会话并清理临时文件。
+
+> 编码提示：Notepad++ 可能改变文件编码或添加 BOM，回写时会一并写入远程，请留意源文件的原始编码。
+
 ## 开发
 
 环境要求：Node.js、pnpm、Rust 工具链。Windows 上使用 MSVC 工具链（已可编译，无需 NASM）。
@@ -89,10 +100,16 @@ pnpm tauri build    # 生成安装包（msi / exe）
 | `ssh_write` | 写入按键字节 |
 | `ssh_resize` | 同步终端窗口尺寸 |
 | `ssh_disconnect` | 断开会话 |
+| `editor_open_file` | 下载远程文件到临时副本并用本机程序打开，返回编辑会话信息 |
+| `editor_list` / `editor_close` | 列出 / 关闭外部编辑器会话 |
+| `editor_resolve_conflict` | 冲突决策：用本地覆盖远程，或放弃本地改动 |
 
 事件：
 - `ssh://output` — 远端输出（payload 含 `id` 与 `data` 字节数组）
 - `ssh://closed` — 会话关闭（payload 含 `id`）
+- `editor://saved` — 编辑保存已回写远程（payload 含 `id`、`sessionId`、`remotePath`）
+- `editor://conflict` — 远程文件在编辑期间被他人改动，等待用户决策
+- `editor://error` / `editor://closed` — 回写失败 / 会话结束
 
 ## 安全须知
 

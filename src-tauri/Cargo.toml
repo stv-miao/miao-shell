@@ -50,6 +50,9 @@ base64 = "0.22"
 rand = "0.8"
 # 目录下载打包为 ZIP：精简特性避免额外依赖与 MSRV 抬高
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# AI 助手：调用 OpenAI 兼容 LLM API。ureq 同步轻量，MSRV 1.71 不抬高工具链；
+# native-tls 在 Windows 走系统 schannel，避免 aws-lc-rs 的 NASM 依赖。
+ureq = { version = "2.12.1", default-features = false, features = ["native-tls", "json"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

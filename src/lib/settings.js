@@ -5,10 +5,20 @@ const SETTINGS_KEY = "miao-shell-settings";
 const MAX_CUSTOM_COMMANDS = 200;
 const MAX_COMMAND_LEN = 200;
 const MAX_DESC_LEN = 200;
+const MAX_AI_MODELS = 20;
+const MAX_AI_NAME_LEN = 60;
+const MAX_AI_URL_LEN = 300;
+const MAX_AI_KEY_LEN = 500;
+const MAX_AI_MODEL_LEN = 100;
+const MAX_EDITOR_PATH_LEN = 500;
 
 /** 生成自定义命令条目的稳定 id（编辑/删除时用于定位行） */
 export const newCommandId = () =>
   `cmd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+
+/** 生成 AI 模型条目的稳定 id（选用/删除时用于定位） */
+export const newAiModelId = () =>
+  `ai-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
 /**
  * 规范化自定义命令：过滤非法项、按命令去重、限量。
@@ -31,6 +41,34 @@ function normalizeCustomCommands(value) {
       desc,
     });
     if (out.length >= MAX_CUSTOM_COMMANDS) break;
+  }
+  return out;
+}
+
+/**
+ * 规范化 AI 模型列表：过滤非法项、按名称去重、限量。
+ * 名称必填；接口地址 / 模型 ID / API Key 允许为空（本地模型可能不需要 Key）。
+ */
+function normalizeAiModels(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    if (!name || name.length > MAX_AI_NAME_LEN || seen.has(name)) continue;
+    const baseUrl = typeof item.baseUrl === "string" ? item.baseUrl.trim().slice(0, MAX_AI_URL_LEN) : "";
+    const apiKey = typeof item.apiKey === "string" ? item.apiKey.trim().slice(0, MAX_AI_KEY_LEN) : "";
+    const model = typeof item.model === "string" ? item.model.trim().slice(0, MAX_AI_MODEL_LEN) : "";
+    seen.add(name);
+    out.push({
+      id: typeof item.id === "string" && item.id ? item.id : newAiModelId(),
+      name,
+      baseUrl,
+      apiKey,
+      model,
+    });
+    if (out.length >= MAX_AI_MODELS) break;
   }
   return out;
 }
@@ -142,6 +180,39 @@ export const CUSTOM_COLOR_KEYS = [
 
 export const DEFAULT_CUSTOM_THEME = { base: "dark", colors: {} };
 
+/**
+ * 内置预置 AI 模型：智谱 Flash 系列（免费）。
+ * API Key 从 .env.local 读取（已被 git 忽略），不硬编码进源码。
+ * 固定 id 保证合并去重稳定；用户删掉后不再自动注入（见 loadSettings 的 aiPresetVersion）。
+ * GLM-4.7-Flash 高峰期易触发账户限流(1302)，v2 起追加更稳定的 GLM-4-Flash 并默认选用。
+ */
+const PRESET_VERSION = 2;
+const GLM4FLASH_PRESET_ID = "ai-preset-zhipu-glm4flash";
+
+// 预置模型仅用于开发调试：生产构建（import.meta.env.DEV === false）时为空数组。
+// Vite 在构建期静态替换并 tree-shake 掉整段数据，发布包不再携带示例模型，
+// 同时避免 .env.local 中的 VITE_ZHIPU_API_KEY 被内联进产物。
+const PRESET_AI_MODELS = import.meta.env.DEV
+  ? [
+      {
+        id: "ai-preset-zhipu-glm47flash",
+        name: "智谱 GLM-4.7-Flash",
+        baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+        apiKey: (import.meta.env.VITE_ZHIPU_API_KEY || "").trim(),
+        model: "glm-4.7-flash",
+        sinceVersion: 1,
+      },
+      {
+        id: GLM4FLASH_PRESET_ID,
+        name: "智谱 GLM-4-Flash",
+        baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+        apiKey: (import.meta.env.VITE_ZHIPU_API_KEY || "").trim(),
+        model: "glm-4-flash",
+        sinceVersion: 2,
+      },
+    ]
+  : [];
+
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;
 
 /** 把 hex 颜色与另一颜色按比例混合，t=0 返回原色，t=1 返回目标色 */
@@ -217,6 +288,17 @@ export const FONT_OPTIONS = [
   { label: "等宽通用", value: 'Menlo, Monaco, "Courier New", monospace' },
 ];
 
+/** 会话有效期选项：value 为分钟数，0 表示一直保持（不自动断开） */
+export const SESSION_TIMEOUT_OPTIONS = [
+  { label: "一直（不自动断开）", value: 0 },
+  { label: "10 分钟", value: 10 },
+  { label: "20 分钟", value: 20 },
+  { label: "30 分钟", value: 30 },
+  { label: "60 分钟", value: 60 },
+  { label: "120 分钟", value: 120 },
+];
+const VALID_SESSION_TIMEOUTS = new Set(SESSION_TIMEOUT_OPTIONS.map((o) => o.value));
+
 export const DEFAULT_SETTINGS = {
   theme: "dark",
   customTheme: { ...DEFAULT_CUSTOM_THEME, colors: {} },
@@ -226,10 +308,22 @@ export const DEFAULT_SETTINGS = {
   downloadDir: "",
   // 下载保存提示：勾选后下载时会先弹出确认框让用户确认/修改保存位置
   downloadPrompt: false,
+  // 远程文件打开方式：外部程序可执行文件绝对路径；空串表示使用系统记事本
+  editorPath: "",
   // 用户自定义常用命令：{ id, command, desc }[]，参与终端命令提示
   customCommands: [],
   // 是否启用常用命令：关闭后终端右上角的悬浮按钮不再显示
   quickCommandsEnabled: true,
+  // 会话有效期（分钟）：用户无操作超过该时长自动断开；0 表示一直保持
+  sessionTimeout: 0,
+  // 智能助手：总开关 + 模型列表（{ id, name, baseUrl, apiKey, model }[]）+ 当前选用模型 id
+  // 首次启动内置智谱 Flash 系列预置模型，默认选用更稳定的 GLM-4-Flash
+  aiEnabled: true,
+  aiModels: PRESET_AI_MODELS.map(({ sinceVersion, ...m }) => ({ ...m })),
+  // 预置模型仅开发调试存在；生产构建置空，避免预设 id 残留与悬空选中
+  aiActiveModelId: import.meta.env.DEV ? GLM4FLASH_PRESET_ID : "",
+  // 预置模型注入版本号：低于 PRESET_VERSION 时补齐新增模型；已注入后用户删除不再加回
+  aiPresetVersion: PRESET_VERSION,
 };
 
 /** 获取系统默认下载目录，失败时回退到空串 */
@@ -246,6 +340,21 @@ export function loadSettings() {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
     const data = JSON.parse(raw);
+    // 预置模型按版本补齐：
+    // - 老配置只有 aiPresetSeeded（视为 v1），升级到 v2 时补入新增的 GLM-4-Flash
+    // - 已有 aiPresetVersion 且达标时，完全尊重用户列表（删掉的模型不再加回）
+    const presetVersion = Number.isFinite(data.aiPresetVersion)
+      ? data.aiPresetVersion
+      : data.aiPresetSeeded === true ? 1 : 0;
+    const storedModels = normalizeAiModels(data.aiModels);
+    // 只补入「引入版本 > 用户当前版本」的模型：v1 用户只拿 v2 新增的 GLM-4-Flash，
+    // 之前主动删掉的 glm-4.7-flash 不会被重新加回。
+    const aiModels = [
+      ...PRESET_AI_MODELS.filter(
+        (p) => p.sinceVersion > presetVersion && !storedModels.some((m) => m.id === p.id)
+      ).map(({ sinceVersion, ...m }) => ({ ...m })),
+      ...storedModels,
+    ];
     return {
       theme: THEMES[data.theme] || data.theme === CUSTOM_THEME_ID
         ? data.theme
@@ -263,11 +372,40 @@ export function loadSettings() {
         typeof data.downloadPrompt === "boolean"
           ? data.downloadPrompt
           : DEFAULT_SETTINGS.downloadPrompt,
+      editorPath:
+        typeof data.editorPath === "string"
+          ? data.editorPath.trim().slice(0, MAX_EDITOR_PATH_LEN)
+          : DEFAULT_SETTINGS.editorPath,
       customCommands: normalizeCustomCommands(data.customCommands),
       quickCommandsEnabled:
         typeof data.quickCommandsEnabled === "boolean"
           ? data.quickCommandsEnabled
           : DEFAULT_SETTINGS.quickCommandsEnabled,
+      sessionTimeout: VALID_SESSION_TIMEOUTS.has(data.sessionTimeout)
+        ? data.sessionTimeout
+        : DEFAULT_SETTINGS.sessionTimeout,
+      // 首次注入预置模型时顺带开启智能助手；之后完全尊重用户开关
+      aiEnabled:
+        presetVersion === 0
+          ? true
+          : typeof data.aiEnabled === "boolean"
+            ? data.aiEnabled
+            : DEFAULT_SETTINGS.aiEnabled,
+      aiModels,
+      // v1→v2 升级时若仍选着被限流的 glm-4.7-flash，自动切到更稳定的 GLM-4-Flash；
+      // 其余情况尊重用户选择；选用 id 失效时回退到第一个，避免悬空。
+      aiActiveModelId: (() => {
+        const upgradeSwitch =
+          import.meta.env.DEV &&
+          presetVersion === 1 &&
+          data.aiActiveModelId === "ai-preset-zhipu-glm47flash" &&
+          aiModels.some((m) => m.id === GLM4FLASH_PRESET_ID);
+        if (upgradeSwitch) return GLM4FLASH_PRESET_ID;
+        if (typeof data.aiActiveModelId === "string" && aiModels.some((m) => m.id === data.aiActiveModelId))
+          return data.aiActiveModelId;
+        return aiModels.length ? aiModels[0].id : "";
+      })(),
+      aiPresetVersion: PRESET_VERSION,
     };
   } catch {
     return { ...DEFAULT_SETTINGS };

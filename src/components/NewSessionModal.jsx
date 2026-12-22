@@ -3,6 +3,21 @@ import { sshTest } from "../lib/ssh.js";
 import { ensureHostKey, handleHostKeyChallenge, parseHostKeyError } from "../lib/hostKey.js";
 import { IconClose, IconCheck, IconAlert } from "./Icons.jsx";
 
+/**
+ * 新建 / 编辑 SSH 会话弹窗。
+ *
+ * 除了基本表单，这里的「测试连接」有一套完整的主机密钥校验流程：
+ * 首次连接先探测指纹让用户确认（TOFU），测试中若服务端密钥变更会走
+ * handleHostKeyChallenge 决策重试或终止，且最多重试 2 次。
+ * 所有提示经过脱敏，避免把带错误码的密钥错误原文暴露到 UI。
+ *
+ * @param open     弹窗是否显示
+ * @param initial  待编辑会话对象；有值=编辑模式，无值=新建模式
+ * @param onClose  关闭弹窗
+ * @param onSave   保存会话（传出表单对象，port 已转为数字）
+ */
+
+/** 表单初始值 / 重置值 */
 const EMPTY = {
   name: "",
   group: "我的服务器",
@@ -17,7 +32,7 @@ export default function NewSessionModal({ open, initial, onClose, onSave }) {
   const [error, setError] = useState("");
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null); // { ok, message }
-  const isEdit = !!initial;
+  const isEdit = !!initial; // 有 initial 即编辑模式，决定标题与按钮文案
 
   // 编辑模式：把待编辑会话灌入表单（port 转字符串适配 input）
   useEffect(() => {
@@ -34,6 +49,7 @@ export default function NewSessionModal({ open, initial, onClose, onSave }) {
 
   if (!open) return null;
 
+  /** 生成某个字段的 onChange：更新表单的同时清空上一次测试结果 */
   const update = (key) => (e) => {
     setForm((f) => ({ ...f, [key]: e.target.value }));
     setTestResult(null); // 表单变更后旧测试结果失效
@@ -84,6 +100,8 @@ export default function NewSessionModal({ open, initial, onClose, onSave }) {
         return;
       }
 
+      // 测试重试循环：若校验中发现服务端密钥变更，handleHostKeyChallenge 会
+      // 返回 "retry" 让用户确认新指纹后重试；最多 2 次，避免无限循环
       let ok = false;
       let lastErr;
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -126,6 +144,7 @@ export default function NewSessionModal({ open, initial, onClose, onSave }) {
       setError(err);
       return;
     }
+    // 名称留空时用 user@host 自动生成，保证列表里总有可识别的标题
     const name = form.name.trim() || `${form.username}@${form.host}`;
     onSave({ ...form, name, port: Number(form.port) || 22 });
     setForm(EMPTY);

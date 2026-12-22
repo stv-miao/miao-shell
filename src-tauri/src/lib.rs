@@ -1,4 +1,6 @@
+mod ai;
 mod crypto;
+mod editor;
 mod known_hosts;
 mod session;
 
@@ -8,6 +10,7 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager, State};
 use tokio::sync::Mutex as AsyncMutex;
 
+use editor::{EditorInfo, EditorRegistry};
 use known_hosts::{KnownHosts, host_key};
 use session::SshSession;
 
@@ -18,6 +21,8 @@ use session::SshSession;
 /// 阻塞其他会话的按键输入与文件浏览。
 pub struct AppState {
     sessions: AsyncMutex<HashMap<String, Arc<SshSession>>>,
+    /// 外部编辑器会话表，与 SSH 会话表独立，避免互相持锁。
+    editors: EditorRegistry,
 }
 
 impl AppState {
@@ -225,6 +230,66 @@ fn crypto_decrypt(payload: String) -> Result<String, String> {
     crypto::decrypt(&payload)
 }
 
+/// AI 助手：把自然语言转换成一条 shell 命令。
+/// 同步函数由 Tauri 放到阻塞线程池执行，不占用异步运行时。
+#[tauri::command]
+fn ai_generate_command(
+    base_url: String,
+    api_key: String,
+    model: String,
+    prompt: String,
+    cwd: String,
+) -> Result<String, String> {
+    ai::generate_command(&base_url, &api_key, &model, &prompt, &cwd)
+}
+
+/// 外部编辑器：下载远程文件到临时目录并用本机程序打开。
+/// editor_path 为空时使用系统记事本。后台自动监听保存并回写远程。
+#[tauri::command]
+async fn editor_open_file(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    id: String,
+    remote_path: String,
+    editor_path: String,
+) -> Result<EditorInfo, String> {
+    let sess = state.get_session(&id).await?;
+    editor::open_file(sess, state.editors.clone(), app, &id, &remote_path, &editor_path).await
+}
+
+/// 列出当前所有外部编辑器会话，供前端展示「编辑中」状态。
+#[tauri::command]
+async fn editor_list(state: State<'_, AppState>) -> Result<Vec<EditorInfo>, String> {
+    Ok(state.editors.list().await)
+}
+
+/// 主动关闭一个外部编辑器会话（放弃回写并清理临时文件）。
+#[tauri::command]
+async fn editor_close(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    edit_id: String,
+) -> Result<(), String> {
+    state.editors.close_one(&edit_id, &app).await
+}
+
+/// 冲突决策：overwrite=true 用本地覆盖远程，false 放弃本地改动。
+#[tauri::command]
+async fn editor_resolve_conflict(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    edit_id: String,
+    overwrite: bool,
+) -> Result<(), String> {
+    let sess_info = state
+        .editors
+        .get(&edit_id)
+        .await
+        .ok_or_else(|| format!("编辑会话不存在: {edit_id}"))?;
+    let sess = state.get_session(&sess_info.session_id).await?;
+    editor::resolve_conflict(&sess, &sess_info, &app, overwrite).await
+}
+
 /// 重命名远程文件或目录
 #[tauri::command]
 async fn sftp_rename(
@@ -279,25 +344,44 @@ async fn sftp_download(
 
 /// 主动断开指定会话
 #[tauri::command]
-async fn ssh_disconnect(state: State<'_, AppState>, id: String) -> Result<(), String> {
+async fn ssh_disconnect(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<(), String> {
     // 先从表中摘除并释放锁，再在锁外关闭连接
     let sess = {
         let mut sessions = state.sessions.lock().await;
         sessions.remove(&id)
     };
+    // 该连接上的外部编辑器会话一并结束，避免后台任务持有已断开的会话句柄
+    let editors = state.editors.list().await;
+    for e in editors.into_iter().filter(|e| e.session_id == id) {
+        state.editors.close_one(&e.id, &app).await.ok();
+    }
     if let Some(sess) = sess {
         sess.close().await;
     }
     Ok(())
 }
 
+/// 应用退出时同步清理程序目录下的临时文件。
+fn cleanup_editor_tmp() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let _ = std::fs::remove_dir_all(dir.join("tmp"));
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             sessions: AsyncMutex::new(HashMap::new()),
+            editors: EditorRegistry::new(),
         })
         .invoke_handler(tauri::generate_handler![
             ssh_connect,
@@ -315,9 +399,20 @@ pub fn run() {
             sftp_rename,
             sftp_remove,
             sftp_download,
+            editor_open_file,
+            editor_list,
+            editor_close,
+            editor_resolve_conflict,
             crypto_encrypt,
-            crypto_decrypt
+            crypto_decrypt,
+            ai_generate_command
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|_app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            cleanup_editor_tmp();
+        }
+    });
 }

@@ -2,6 +2,20 @@ import { useCallback, useEffect, useState } from "react";
 import { sftpList, sftpHome } from "../lib/ssh.js";
 import { IconClose, IconFolder, IconChevronRight, IconSwap } from "./Icons.jsx";
 
+/**
+ * 底部面板：在「SFTP 文件管理」与「资源监控」两个视图间切换。
+ *
+ * 现状说明（重要）：
+ * - 远端文件区（RemotePanel）是**可用实现**，通过 SFTP 拉取真实目录。
+ * - 本地文件区、资源监控均为**占位 UI**（写死的示例数据），尚未接入后端。
+ *   详细的本地⇄远端传输已在 FileBrowser 组件中实现，本组件偏早期版本。
+ *
+ * @param panel     当前面板类型："sftp" | "monitor" | 空（null 时不渲染）
+ * @param onClose   关闭面板
+ * @param sessionId 当前 SSH 会话 id
+ * @param connected 是否已连接，未连接时远端区显示提示而非文件列表
+ */
+
 /** 将 Unix 秒数格式化为 YYYY/MM/DD HH:MM */
 function formatTime(secs) {
   if (!secs) return "";
@@ -10,7 +24,7 @@ function formatTime(secs) {
   return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-/**  human-readable 文件大小 */
+/** 把字节数格式化为易读单位；目录不显示大小（返回空串） */
 function formatSize(bytes, isDir) {
   if (isDir) return "";
   if (bytes < 1024) return `${bytes} B`;
@@ -19,12 +33,17 @@ function formatSize(bytes, isDir) {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
 }
 
+/** 按条目类型渲染图标：目录用文件夹、软链用箭头、普通文件用方块 */
 function FileIcon({ kind }) {
   if (kind === "dir") return <span className="file-icon dir"><IconFolder size={14} /></span>;
   if (kind === "symlink") return <span className="file-icon link">↗</span>;
   return <span className="file-icon file">▪</span>;
 }
 
+/**
+ * 远端文件列表：本组件中唯一有真实后端交互的部分。
+ * 支持路径输入回车跳转、返回上级、刷新，双击目录进入。
+ */
 function RemotePanel({ sessionId, connected }) {
   const [path, setPath] = useState("/");
   const [entries, setEntries] = useState([]);
@@ -54,6 +73,8 @@ function RemotePanel({ sessionId, connected }) {
       setPath("/");
       return;
     }
+    // cancelled 标志：会话快速切换时，丢弃旧会话迟到的异步结果，
+    // 避免后到的响应覆盖新会话的目录内容（竞态防护）
     let cancelled = false;
     (async () => {
       setLoading(true);
@@ -116,6 +137,7 @@ function RemotePanel({ sessionId, connected }) {
               <div
                 key={entry.name}
                 className="file-table-row"
+                // 只有目录响应双击；文件双击无动作（本组件不支持下载）
                 onDoubleClick={() => entry.kind === "dir" && enterDir(entry.name)}
                 title={entry.kind === "dir" ? "双击进入目录" : entry.name}
               >
@@ -152,6 +174,7 @@ export default function BottomPanel({ panel, onClose, sessionId, connected }) {
 
       {panel === "sftp" ? (
         <div className="sftp-body">
+          {/* 本地文件区：占位 UI，目录列表写死，尚未接入本地文件系统浏览 */}
           <div className="sftp-pane local-pane">
             <div className="sftp-pane-title">本地文件</div>
             <div className="sftp-path">C:\Users\admin</div>
@@ -166,6 +189,7 @@ export default function BottomPanel({ panel, onClose, sessionId, connected }) {
           <RemotePanel sessionId={sessionId} connected={connected} />
         </div>
       ) : (
+        {/* 资源监控：占位 UI，数值全部写死为 --，等待后端采集命令支持 */}
         <div className="monitor-body">
           <div className="monitor-card">
             <div className="monitor-label">CPU</div>
