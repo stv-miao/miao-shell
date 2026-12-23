@@ -269,7 +269,125 @@ pub struct SshSession {
     close_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
 
+/// 通过同一 SSH 连接的独立 exec 通道探测交互 shell 的当前工作目录。
+///
+/// 原理（对齐 FinalShell / 开源 finallyshell 的 /proc 方案）：
+/// exec 通道与交互 shell 同属一个 sshd 会话进程的子孙。本脚本从自身 PID 沿
+/// PPID 向上找到 sshd（含 OpenSSH 9.8+ 的 sshd-session）或 dropbear 祖先，
+/// 再在该祖先的子进程里找「带控制终端」的那一个（exec 通道没有 TTY，
+/// 所以它就是交互 shell），最后读它的前台进程组（或 shell 自身）的 cwd。
+///
+/// 只读 /proc，POSIX sh 语法（兼容 BusyBox），不向交互 PTY 写入任何字节，
+/// 因此无命令回显、无需 clear、不会闪烁。非 Linux 或 /proc 不可读时静默返回
+/// Ok(None)，不影响终端使用。
+const CWD_PROBE_SCRIPT: &str = r#"export LC_ALL=C
+p=$$
+while :; do
+  read -r comm 2>/dev/null </proc/$p/comm || exit 0
+  case $comm in sshd*|dropbear*) break ;; esac
+  read -r s 2>/dev/null </proc/$p/stat || exit 0
+  s=${s##*) }
+  set -- $s
+  [ "$2" -gt 1 ] 2>/dev/null || exit 0
+  p=$2
+done
+kids=$(cat /proc/$p/task/*/children 2>/dev/null)
+if [ -z "$kids" ]; then
+  for f in /proc/[0-9]*/stat; do
+    read -r s 2>/dev/null <$f || continue
+    s=${s##*) }
+    set -- $s
+    [ "$2" = "$p" ] || continue
+    c=${f#/proc/}
+    kids="$kids ${c%/stat}"
+  done
+fi
+shell=
+fg=
+for c in $kids; do
+  read -r s 2>/dev/null </proc/$c/stat || continue
+  s=${s##*) }
+  set -- $s
+  [ "$5" = 0 ] && continue
+  shell=$c
+  fg=$6
+  break
+done
+[ -n "$shell" ] || exit 0
+d=$(readlink /proc/$fg/cwd 2>/dev/null)
+[ -n "$d" ] || d=$(readlink /proc/$shell/cwd 2>/dev/null)
+[ -n "$d" ] || exit 0
+printf 'MSHELL_CWD:%s\n' "$d"
+"#;
+
 impl SshSession {
+    /// 从独立 exec 通道读取交互 shell 的当前工作目录。
+    /// 5 秒超时保护；探测不到时返回 Ok(None)（非 Linux / hidepid / 自定义 sshd 等场景）。
+    pub async fn probe_cwd(&self) -> Result<Option<String>, String> {
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut channel = self
+                .handle
+                .channel_open_session()
+                .await
+                .map_err(|e| format!("打开 exec 通道失败: {e}"))?;
+            channel
+                .exec(true, CWD_PROBE_SCRIPT)
+                .await
+                .map_err(|e| format!("执行 cwd 探测失败: {e}"))?;
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                    ChannelMsg::ExtendedData { data, .. } => err.extend_from_slice(&data),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            let _ = channel.close().await;
+            Ok::<(Vec<u8>, Vec<u8>), String>((out, err))
+        })
+        .await;
+
+        let (out, err) = match result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                crate::logger::log("WARN", "cwd_probe", &format!("failed err={e}"));
+                return Err(e);
+            }
+            Err(_) => {
+                crate::logger::log("WARN", "cwd_probe", "timeout 5s");
+                return Err("cwd 探测超时".to_string());
+            }
+        };
+
+        let text = String::from_utf8_lossy(&out);
+        let dir = text
+            .lines()
+            .find_map(|line| line.strip_prefix("MSHELL_CWD:"))
+            .map(str::trim)
+            .filter(|d| {
+                d.starts_with('/')
+                    && !d.ends_with(" (deleted)")
+                    && !d.contains('\n')
+                    && !d.contains('\r')
+            })
+            .map(str::to_string);
+        crate::logger::log(
+            "DEBUG",
+            "cwd_probe",
+            &format!(
+                "elapsed={:?} out={} err={} dir={:?}",
+                started.elapsed(),
+                out.len(),
+                err.len(),
+                dir
+            ),
+        );
+        Ok(dir)
+    }
+
     /// 在已有 SSH 连接上开一个独立的 SFTP 子系统会话。
     /// 每次操作独立开通道、用完即关，避免与 shell 读任务长期竞争资源。
     async fn open_sftp(&self) -> Result<SftpSession, String> {
@@ -305,6 +423,7 @@ impl SshSession {
 
     /// 主动关闭会话与连接（幂等，&self 可被多个调用方共享）
     pub async fn close(&self) {
+        crate::logger::log("INFO", "session", "close begin");
         let tx = self.close_tx.lock().ok().and_then(|mut g| g.take());
         if let Some(tx) = tx {
             let _ = tx.send(());
@@ -315,6 +434,7 @@ impl SshSession {
             .handle
             .disconnect(russh::Disconnect::ByApplication, "", "en")
             .await;
+        crate::logger::log("INFO", "session", "close done");
     }
 
     /// 列出远程目录内容。
@@ -828,6 +948,7 @@ where
     // 超时时 attempt future 被 drop，handle 随之断开，前端 catch 分支重置状态可重试。
     let attempt = async {
         let config = client_config();
+        let started = std::time::Instant::now();
 
         let addr = format!("{host}:{port}");
         let verdict = Arc::new(Mutex::new(None));
@@ -841,8 +962,19 @@ where
         )
         .await
         {
-            Ok(h) => h,
-            Err(e) => return Err(host_key_error(&verdict, format!("连接失败: {e}"))),
+            Ok(h) => {
+                crate::logger::log(
+                    "INFO",
+                    "session",
+                    &format!("kex done {addr} elapsed={:?}", started.elapsed()),
+                );
+                h
+            }
+            Err(e) => {
+                let err = host_key_error(&verdict, format!("连接失败: {e}"));
+                crate::logger::log("ERROR", "session", &format!("kex failed {addr} err={err}"));
+                return Err(err);
+            }
         };
 
         let auth = handle
@@ -850,8 +982,14 @@ where
             .await
             .map_err(|e| format!("认证失败: {e}"))?;
         if !auth.success() {
+            crate::logger::log("ERROR", "session", &format!("auth failed {username}@{addr}"));
             return Err("认证失败：用户名或密码错误".to_string());
         }
+        crate::logger::log(
+            "INFO",
+            "session",
+            &format!("auth ok {username}@{addr} elapsed={:?}", started.elapsed()),
+        );
 
         let channel = handle
             .channel_open_session()
@@ -862,29 +1000,60 @@ where
             .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
             .await
             .map_err(|e| format!("请求 PTY 失败: {e}"))?;
+        crate::logger::log(
+            "INFO",
+            "session",
+            &format!("pty ready {addr} cols={cols} rows={rows} elapsed={:?}", started.elapsed()),
+        );
         channel
             .request_shell(true)
             .await
             .map_err(|e| format!("启动 shell 失败: {e}"))?;
+        crate::logger::log(
+            "INFO",
+            "session",
+            &format!("shell requested {addr} elapsed={:?}", started.elapsed()),
+        );
 
         let (mut reader, writer) = channel.split();
         let (close_tx, close_rx) = oneshot::channel::<()>();
 
         // 后台读任务：持续把远端输出推给前端，直到通道关闭或收到主动关闭信号
         tokio::spawn(async move {
-            tokio::select! {
-                _ = close_rx => {},
+            let reason = tokio::select! {
+                _ = close_rx => "local close",
                 _ = async {
                     while let Some(msg) = reader.wait().await {
                         match msg {
-                            ChannelMsg::Data { data } => on_data(data.to_vec()),
-                            ChannelMsg::ExtendedData { data, .. } => on_data(data.to_vec()),
-                            ChannelMsg::Eof | ChannelMsg::Close => break,
-                            _ => {}
+                            ChannelMsg::Data { data } => {
+                                crate::logger::log(
+                                    "DEBUG",
+                                    "session_read",
+                                    &format!("Data len={} preview={}", data.len(), crate::logger::preview_bytes(&data, 160)),
+                                );
+                                on_data(data.to_vec());
+                            }
+                            ChannelMsg::ExtendedData { data, .. } => {
+                                crate::logger::log(
+                                    "DEBUG",
+                                    "session_read",
+                                    &format!("ExtData len={} preview={}", data.len(), crate::logger::preview_bytes(&data, 160)),
+                                );
+                                on_data(data.to_vec());
+                            }
+                            ChannelMsg::Eof | ChannelMsg::Close => {
+                                crate::logger::log("WARN", "session_read", "Eof/Close");
+                                break;
+                            }
+                            other => {
+                                crate::logger::log("DEBUG", "session_read", &format!("other={other:?}"));
+                            }
                         }
                     }
-                } => {},
-            }
+                    "remote eof"
+                } => "remote eof",
+            };
+            crate::logger::log("WARN", "session_read", &format!("reader exited: {reason}"));
             on_close();
         });
 

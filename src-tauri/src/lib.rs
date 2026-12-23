@@ -2,9 +2,11 @@ mod ai;
 mod crypto;
 mod editor;
 mod known_hosts;
+mod logger;
 mod session;
 
 use std::collections::HashMap;
+use std::time::Instant;
 use std::sync::Arc;
 
 use tauri::{Emitter, Manager, State};
@@ -55,6 +57,14 @@ async fn ssh_connect(
     let app_for_output = app.clone();
     let id_for_close = id.clone();
     let app_for_close = app.clone();
+    let log_close_id = id.clone();
+
+    logger::log(
+        "INFO",
+        "ssh_connect",
+        &format!("begin id={id} {username}@{host}:{port} cols={cols} rows={rows}"),
+    );
+    let started = Instant::now();
 
     //  Strict 校验：已信任主机的指纹作为期望值传给握手层。
     //  未信任时为 None，握手层会拒绝并返回 HOST_KEY_UNKNOWN 让前端确认。
@@ -63,9 +73,14 @@ async fn ssh_connect(
     );
     let kh = KnownHosts::load(&kh_path).await;
     let expected = kh.get(&host_key(&host, port)).map(str::to_string);
+    logger::log(
+        "INFO",
+        "ssh_connect",
+        &format!("host_key expected={:?} id={id}", expected.as_deref()),
+    );
 
     let sess = Arc::new(
-        session::connect(
+        match session::connect(
             &host,
             port,
             &username,
@@ -74,27 +89,54 @@ async fn ssh_connect(
             rows,
             expected.as_deref(),
             move |bytes| {
+                logger::log(
+                    "DEBUG",
+                    "ssh_output",
+                    &format!(
+                        "id={id_for_output} len={} preview={}",
+                        bytes.len(),
+                        logger::preview_bytes(&bytes, 160)
+                    ),
+                );
                 let _ = app_for_output.emit(
                     "ssh://output",
                     serde_json::json!({ "id": id_for_output, "data": bytes }),
                 );
             },
             move || {
+                logger::log("WARN", "ssh_closed", &format!("id={log_close_id} remote closed"));
                 let _ = app_for_close.emit(
                     "ssh://closed",
                     serde_json::json!({ "id": id_for_close }),
                 );
             },
         )
-        .await?,
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                logger::log(
+                    "ERROR",
+                    "ssh_connect",
+                    &format!("failed id={id} elapsed={:?} err={e}", started.elapsed()),
+                );
+                return Err(e);
+            }
+        },
+    );
+    logger::log(
+        "INFO",
+        "ssh_connect",
+        &format!("shell ready id={id} elapsed={:?}", started.elapsed()),
     );
 
     // 一次加锁完成替换，拿到被替换的旧会话；关闭操作放到锁外，避免阻塞其他会话
     let old = {
         let mut sessions = state.sessions.lock().await;
-        sessions.insert(id, sess)
+        sessions.insert(id.clone(), sess)
     };
     if let Some(old) = old {
+        logger::log("INFO", "ssh_connect", &format!("closing replaced session id={id}"));
         old.close().await;
     }
     Ok(())
@@ -172,8 +214,22 @@ async fn ssh_host_key_remove(
 /// 向指定会话写入用户输入（终端按键字节）
 #[tauri::command]
 async fn ssh_write(state: State<'_, AppState>, id: String, data: Vec<u8>) -> Result<(), String> {
-    let sess = state.get_session(&id).await?;
-    sess.write(data).await
+    let sess = match state.get_session(&id).await {
+        Ok(s) => s,
+        Err(e) => {
+            logger::log("ERROR", "ssh_write", &format!("id={id} err={e}"));
+            return Err(e);
+        }
+    };
+    let res = sess.write(data.clone()).await;
+    if let Err(ref e) = res {
+        logger::log(
+            "ERROR",
+            "ssh_write",
+            &format!("id={id} len={} preview={} err={e}", data.len(), logger::preview_bytes(&data, 80)),
+        );
+    }
+    res
 }
 
 /// 通知指定会话终端窗口尺寸变化
@@ -186,6 +242,13 @@ async fn ssh_resize(
 ) -> Result<(), String> {
     let sess = state.get_session(&id).await?;
     sess.resize(cols, rows).await
+}
+
+/// 通过独立 exec 通道探测交互 shell 当前目录（不碰终端 PTY，无回显/无闪烁）。
+#[tauri::command]
+async fn ssh_probe_cwd(state: State<'_, AppState>, id: String) -> Result<Option<String>, String> {
+    let sess = state.get_session(&id).await?;
+    sess.probe_cwd().await
 }
 
 /// 列出远程目录内容
@@ -354,6 +417,7 @@ async fn ssh_disconnect(
         let mut sessions = state.sessions.lock().await;
         sessions.remove(&id)
     };
+    logger::log("INFO", "ssh_disconnect", &format!("id={id} found={}", sess.is_some()));
     // 该连接上的外部编辑器会话一并结束，避免后台任务持有已断开的会话句柄
     let editors = state.editors.list().await;
     for e in editors.into_iter().filter(|e| e.session_id == id) {
@@ -392,6 +456,7 @@ pub fn run() {
             ssh_host_key_remove,
             ssh_write,
             ssh_resize,
+            ssh_probe_cwd,
             ssh_disconnect,
             sftp_list,
             sftp_home,
@@ -405,10 +470,13 @@ pub fn run() {
             editor_resolve_conflict,
             crypto_encrypt,
             crypto_decrypt,
-            ai_generate_command
+            ai_generate_command,
+            logger::log_event
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
+
+    logger::log("INFO", "app", "started");
 
     app.run(|_app, event| {
         if matches!(event, tauri::RunEvent::Exit) {

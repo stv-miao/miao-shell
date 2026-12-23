@@ -27,6 +27,11 @@ export function sshResize(id, cols, rows) {
   return invoke("ssh_resize", { id, cols, rows });
 }
 
+/** 通过独立 exec 通道探测交互 shell 的当前目录；探测不到返回 null */
+export function sshProbeCwd(id) {
+  return invoke("ssh_probe_cwd", { id });
+}
+
 /** 断开会话 */
 export function sshDisconnect(id) {
   return invoke("ssh_disconnect", { id });

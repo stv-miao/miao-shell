@@ -14,11 +14,13 @@ import {
   sshConnect,
   sshWrite,
   sshResize,
+  sshProbeCwd,
   sshDisconnect,
   onOutput,
   onClosed,
 } from "../lib/ssh.js";
 import { getTheme } from "../lib/settings.js";
+import { logDebug, logInfo, logWarn, logError } from "../lib/logger.js";
 
 /**
  * 终端滚动条纤细化兜底：直接把样式注入文档 head，绕过 CSS 打包顺序/缓存导致
@@ -109,44 +111,6 @@ async function readText() {
 }
 
 /**
- * 把连接初期缓存的欢迎信息字节，转成远端 shell `printf '%b'` 可解析的转义串。
- * 逐字节编码为 \0NNN（八进制），避免欢迎信息中的引号、反斜杠、百分号、
- * ANSI 颜色序列或 UTF-8 中文字节被 shell 解析或二次转义。
- *
- * 关键：丢弃字节流里的 \r，只保留 \n。因为远端 printf 的输出经 PTY 时
- * ONLCR 会把 \n 再转成 \r\n；若缓存里已有 \r，会变成 \r\r\n 产生多余空行。
- */
-function bytesToPrintfEscapes(chunks) {
-  let out = "";
-  for (const chunk of chunks) {
-    for (const byte of chunk) {
-      if (byte === 0x0d) continue; // 丢弃 \r，交给 PTY 的 ONLCR 补回
-      out += "\\0" + byte.toString(8).padStart(3, "0");
-    }
-  }
-  return out;
-}
-
-/**
- * 拼接缓存分片，并去掉末尾的 shell 提示符残片。
- * 提示符通常是最后一行且不以换行结尾，而 Last login / motd 均以换行收尾；
- * 只保留到最后一个 \n（含），避免 clear 后重放出一个多余的旧提示符。
- */
-function joinBannerChunks(chunks) {
-  if (!chunks.length) return [];
-  const total = chunks.reduce((n, c) => n + c.length, 0);
-  const all = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    all.set(c, off);
-    off += c.length;
-  }
-  let end = all.length;
-  while (end > 0 && all[end - 1] !== 0x0a) end--;
-  return end > 0 ? [all.subarray(0, end)] : [];
-}
-
-/**
  * 单个终端标签。每个实例拥有独立的 xterm、sessionId 与事件监听。
  * props:
  *   sessionId - 后端会话 id（首次连接时生成，之后稳定）
@@ -176,18 +140,18 @@ export default function TerminalTab({
   // 用 ref 保存激活状态：ResizeObserver 回调是持久闭包，需读取最新值
   const activeRef = useRef(active);
   activeRef.current = active;
-  // 用 ref 保存最新回调，避免 OSC handler 闭包捕获旧值
+  // 用 ref 保存最新回调，避免 OSC handler / 目录探测闭包捕获旧值
   const onCwdRef = useRef(onCwd);
   onCwdRef.current = onCwd;
-  const injectTimerRef = useRef(null);
   // 会话有效期：无操作自动断开的计时器（分钟转成毫秒）
   const idleTimerRef = useRef(null);
   // 写入失败是否已提示过：避免连接已死时每次按键都刷屏提示
   const writeFailedNotifiedRef = useRef(false);
-  // 连接初期的欢迎信息（Last login / motd）字节分片。注入钩子会 clear 清屏，
-  // 清屏前先把这些字节缓存下来，转成 shell printf 转义后随 clear 一起重放。
-  const bannerChunksRef = useRef([]);
-  const capturingBannerRef = useRef(false);
+  // 目录探测定时器与在途标记（按 Enter 后触发独立 exec 通道探测）
+  const cwdProbeTimersRef = useRef([]);
+  const cwdProbeInFlightRef = useRef(false);
+  const runCwdProbeRef = useRef(async () => {});
+  const scheduleCwdProbeRef = useRef(() => {});
   // 用 ref 保存最新设置：Terminal 实例只在挂载时创建，主题/字体需动态应用而非重建
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -199,8 +163,45 @@ export default function TerminalTab({
   // 进入 CSI ?1049h / ?47h，退出 CSI ?1049l / ?47l。
   // 全屏期间禁用命令提示，否则编辑器按键会被当成命令行缓冲追踪并误弹候选浮层。
   const altScreenRef = useRef(false);
-  // 当前远端工作目录：由 OSC 1337 上报，供 AI 助手生成命令时作上下文
+  // 当前远端工作目录：OSC 1337/7 被动上报 + exec 通道只读 /proc 探测，
+  // 供 AI 助手生成命令时作上下文。全程不向交互 PTY 注入任何命令。
   const cwdRef = useRef("");
+
+  const applyCwd = (dir) => {
+    if (!dir || dir === cwdRef.current) return;
+    cwdRef.current = dir;
+    onCwdRef.current?.(dir);
+  };
+
+  // 探测交互 shell 的当前目录（独立 exec 通道，不碰终端 PTY）
+  runCwdProbeRef.current = async () => {
+    if (!aliveRef.current || !connectedRef.current || cwdProbeInFlightRef.current) return;
+    cwdProbeInFlightRef.current = true;
+    try {
+      const dir = await sshProbeCwd(sessionId);
+      if (dir && aliveRef.current && connectedRef.current) {
+        applyCwd(dir);
+        logInfo("term", `cwd probed id=${sessionId} dir=${dir}`);
+      }
+    } catch (e) {
+      logWarn("term", `cwd probe failed id=${sessionId} err=${String(e)}`);
+    } finally {
+      cwdProbeInFlightRef.current = false;
+    }
+  };
+
+  const clearCwdProbeTimers = () => {
+    cwdProbeTimersRef.current.forEach(clearTimeout);
+    cwdProbeTimersRef.current = [];
+  };
+
+  // 对齐 finallyshell：按 Enter 后 250ms 探测一次，1250ms 再兜底一次慢链路/慢 cd
+  scheduleCwdProbeRef.current = () => {
+    clearCwdProbeTimers();
+    for (const delay of [250, 1250]) {
+      cwdProbeTimersRef.current.push(setTimeout(() => runCwdProbeRef.current(), delay));
+    }
+  };
   // 命令提示：lineBuffer 存当前输入行（ref 避免闭包陈旧），suggestions 驱动浮层渲染
   const lineBufferRef = useRef("");
   const suggestionsRef = useRef([]);
@@ -298,6 +299,7 @@ export default function TerminalTab({
   // 写入失败处理：SSH 通道静默失效（如 NAT 回收连接）时，后端写入会 reject。
   // 此时把状态置为已断开并给出一次明确提示，避免用户对着假连接反复按键却无反应。
   const handleWriteFailure = useCallback(() => {
+    logError("term", `ssh_write failed id=${sessionId}`);
     if (writeFailedNotifiedRef.current) return;
     writeFailedNotifiedRef.current = true;
     connectedRef.current = false;
@@ -387,14 +389,23 @@ export default function TerminalTab({
     termRef.current = term;
     fitRef.current = fit;
 
+    let keyCount = 0;
     term.onData((data) => {
       if (!connectedRef.current) return;
+      keyCount += 1;
+      if (keyCount <= 5) {
+        logDebug("term_input", `id=${sessionId} #${keyCount} len=${data.length} data=${JSON.stringify(data.slice(0, 30))}`);
+      }
       // 任意按键视为用户操作，重置会话有效期计时器
       armIdleTimer();
       // 命令提示：返回 true 表示该按键已被浮层消费，不转发远端
       const consumed = completionApiRef.current?.handleData(data);
       if (consumed) return;
       sshWrite(sessionId, new TextEncoder().encode(data)).catch(handleWriteFailure);
+      // 提交命令后探测交互 shell 的新目录（独立 exec 通道，不产生任何终端回显）
+      if (data.includes("\r") || data.includes("\n")) {
+        scheduleCwdProbeRef.current();
+      }
     });
     term.onResize(({ cols, rows }) => {
       if (connectedRef.current) {
@@ -410,26 +421,36 @@ export default function TerminalTab({
       }
     });
 
-    // 捕获 shell 上报的当前工作目录（OSC 1337;CurrentDir=<path>）。
-    // 该序列终端不显示，仅用于让目录树/文件列表跟随用户 cd 的位置。
+    // 被动捕获 shell 上报的当前工作目录：OSC 1337;CurrentDir=<path> 与
+    // 标准 OSC 7（file://host/path）。序列本身终端不显示，无需注入任何命令。
     const cwdOsc = term.parser.registerOscHandler(1337, (data) => {
       if (data.startsWith("CurrentDir=")) {
-        const dir = data.slice("CurrentDir=".length);
-        cwdRef.current = dir;
-        if (onCwdRef.current) onCwdRef.current(dir);
+        applyCwd(data.slice("CurrentDir=".length));
         return true;
       }
       return false;
+    });
+    const cwdOsc7 = term.parser.registerOscHandler(7, (data) => {
+      const match = data.match(/^file:\/\/[^/]*(\/.*)$/);
+      if (!match) return false;
+      let dir = match[1];
+      try { dir = decodeURIComponent(dir); } catch { /* 保留原始路径 */ }
+      applyCwd(dir);
+      return true;
     });
 
     // 检测 alternate screen buffer 切换，判断 vim/htop/less 等全屏程序。
     // 进入：CSI ?1049h（或旧式 ?47h）；退出：CSI ?1049l（或 ?47l）。
     // xterm 的 CSI handler 参数带前缀 '?'，通过 prefix 字段匹配；返回 false
     // 让 xterm 继续按原样处理该序列，不干扰终端自身状态。
+    // 公开 API 的回调参数是 (number | number[])[]（见 xterm.d.ts），
+    // 不是内部 IParams 对象，没有 .params 字段；子参数以数组形式出现，这里只看主参数。
+    const hasAltScreenParam = (params) =>
+      params.some((p) => typeof p === "number" && (p === 1049 || p === 47));
     const altScreenEnter = term.parser.registerCsiHandler(
       { prefix: "?", final: "h" },
       (params) => {
-        if (params.some((p) => p === 1049 || p === 47)) {
+        if (hasAltScreenParam(params)) {
           altScreenRef.current = true;
           resetCompletion();
         }
@@ -439,7 +460,7 @@ export default function TerminalTab({
     const altScreenExit = term.parser.registerCsiHandler(
       { prefix: "?", final: "l" },
       (params) => {
-        if (params.some((p) => p === 1049 || p === 47)) {
+        if (hasAltScreenParam(params)) {
           altScreenRef.current = false;
           resetCompletion();
         }
@@ -488,12 +509,13 @@ export default function TerminalTab({
       aliveRef.current = false;
       ro.disconnect();
       selDisposable.dispose();
-      if (injectTimerRef.current) clearTimeout(injectTimerRef.current);
+      clearCwdProbeTimers();
       if (idleTimerRef.current) {
         clearTimeout(idleTimerRef.current);
         idleTimerRef.current = null;
       }
       cwdOsc.dispose();
+      cwdOsc7.dispose();
       altScreenEnter.dispose();
       altScreenExit.dispose();
       clearListeners();
@@ -620,6 +642,8 @@ export default function TerminalTab({
     resetCompletion();
     startedRef.current = true;
     onStatus?.("正在连接 ...", false);
+    const connectStarted = Date.now();
+    logInfo("term", `doConnect begin id=${sessionId} ${config.username}@${config.host}:${config.port || 22} cols=${term.cols} rows=${term.rows}`);
 
     const port = Number(config.port) || 22;
     const notice = (msg) => {
@@ -630,20 +654,34 @@ export default function TerminalTab({
       // 主机密钥首信任确认（弹窗期间 startedRef 保持 true 防止重入）。
       // 已信任主机零额外往返；未信任则探测指纹并弹窗，用户拒绝则取消连接。
       const keyOk = await ensureHostKey(config.host, port, notice);
+      logInfo("term", `host_key id=${sessionId} ok=${keyOk} elapsed=${Date.now() - connectStarted}ms`);
       if (!aliveRef.current || !keyOk) {
         startedRef.current = false;
         if (aliveRef.current) onStatus?.("连接已取消", false);
         return;
       }
 
-      // clear 之前先缓存欢迎信息字节；注入钩子执行 clear 后用 printf 原样重放
-      bannerChunksRef.current = [];
-      capturingBannerRef.current = true;
+      let outputChunks = 0;
+      let outputBytes = 0;
       const unOutput = await onOutput(sessionId, (bytes) => {
-        if (capturingBannerRef.current) bannerChunksRef.current.push(bytes);
-        if (aliveRef.current) term.write(bytes);
+        outputChunks += 1;
+        outputBytes += bytes.length;
+        // 前 30 个分片完整记录，之后仅计数，避免长时间会话日志膨胀
+        if (outputChunks <= 30) {
+          const preview = Array.from(bytes.slice(0, 120), (b) =>
+            b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : `\\x${b.toString(16).padStart(2, "0")}`
+          ).join("");
+          logDebug("term_output", `id=${sessionId} #${outputChunks} len=${bytes.length} preview=${preview}`);
+        }
+        try {
+          if (aliveRef.current) term.write(bytes);
+        } catch (e) {
+          logError("term_output", `term.write failed id=${sessionId} err=${String(e)}`);
+        }
       });
       const unClosed = await onClosed(sessionId, () => {
+        clearCwdProbeTimers();
+        logWarn("term", `onClosed id=${sessionId} chunks=${outputChunks} bytes=${outputBytes}`);
         connectedRef.current = false;
         startedRef.current = false;
         if (idleTimerRef.current) {
@@ -661,6 +699,7 @@ export default function TerminalTab({
         return;
       }
       unlisteners.current.push(unOutput, unClosed);
+      logInfo("term", `listeners registered id=${sessionId}`);
 
       const { cols, rows } = term;
       const connectCfg = {
@@ -680,10 +719,13 @@ export default function TerminalTab({
         try {
           await sshConnect(connectCfg);
           connected = true;
+          logInfo("term", `sshConnect ok id=${sessionId} attempt=${attempt} elapsed=${Date.now() - connectStarted}ms`);
           break;
         } catch (err) {
           lastErr = err;
+          logError("term", `sshConnect failed id=${sessionId} attempt=${attempt} elapsed=${Date.now() - connectStarted}ms err=${String(err)}`);
           const action = await handleHostKeyChallenge(err, config.host, port, notice);
+          logInfo("term", `host_key challenge id=${sessionId} action=${action}`);
           if (action === "retry") continue;
           if (action === "abort") {
             startedRef.current = false;
@@ -702,43 +744,14 @@ export default function TerminalTab({
       // 连接成功后立即开始会话有效期倒计时
       armIdleTimer();
 
-      // 注入当前工作目录上报钩子：bash 用 PROMPT_COMMAND，zsh 用 precmd_functions。
-      // printf 输出 OSC 1337 序列，前端注册 handler 捕获，终端本身不显示该序列。
-      // clear 清掉注入命令回显后，用 printf 把 clear 前缓存的欢迎信息重放出来，
-      // 顺序为：清屏 → 欢迎信息 → shell 新提示符，与直接 ssh 登录一致。
-      const initCmdBase =
-        "__mshell_cwd(){ printf '\\033]1337;CurrentDir=%s\\007' \"$PWD\"; }; " +
-        "if [ -n \"$BASH_VERSION\" ]; then PROMPT_COMMAND=\"__mshell_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}\"; " +
-        "elif [ -n \"$ZSH_VERSION\" ]; then precmd_functions=(__mshell_cwd $precmd_functions); " +
-        "fi; __mshell_cwd; clear";
-      injectTimerRef.current = setTimeout(() => {
-        if (!aliveRef.current || !connectedRef.current) return;
-        // 注入前停止缓存：此刻欢迎信息已收齐，避免把命令回显也缓存进去
-        capturingBannerRef.current = false;
-        const escapes = bytesToPrintfEscapes(joinBannerChunks(bannerChunksRef.current));
-        bannerChunksRef.current = [];
-        // PTY canonical 行上限通常 4096 字节，转义串过长会截断整条命令，
-        // 导致连 cwd 钩子都注入失败。超限时放弃重放，仅执行 clear。
-        const replay = escapes.length > 2800 ? "" : escapes;
-        const enc = new TextEncoder();
-
-        // 先关回显，再发长命令：否则这段注入命令（含欢迎信息转义）会被 PTY
-        // 回显出来，在 clear 生效前"闪"一下。stty -echo 这条短命令的回显会被
-        // 随后的 clear 一起清掉；末尾 stty echo 恢复用户输入回显。
-        // 两步之间留 80ms 让 shell 执行 stty；失败时降级为直接注入（仍会回显）。
-        sshWrite(sessionId, enc.encode("stty -echo 2>/dev/null\r"))
-          .catch(() => {})
-          .then(() => new Promise((resolve) => setTimeout(resolve, 80)))
-          .then(() => {
-            if (!aliveRef.current || !connectedRef.current) return;
-            const initCmd = initCmdBase + (replay ? `; printf '%b' '${replay}'` : "") + "; stty echo\r";
-            sshWrite(sessionId, enc.encode(initCmd)).catch(() => {});
-          });
-      }, 250);
+      // 对齐 FinalShell：不向交互 PTY 注入任何命令。
+      // 连接成功后通过独立 exec 通道只读 /proc 获取初始目录；
+      // 后续每次按 Enter 再探测一次（见 term.onData）。
+      runCwdProbeRef.current();
     } catch (err) {
+      clearCwdProbeTimers();
+      logError("term", `doConnect failed id=${sessionId} elapsed=${Date.now() - connectStarted}ms err=${String(err)}`);
       startedRef.current = false;
-      capturingBannerRef.current = false;
-      bannerChunksRef.current = [];
       if (idleTimerRef.current) {
         clearTimeout(idleTimerRef.current);
         idleTimerRef.current = null;
@@ -750,6 +763,8 @@ export default function TerminalTab({
 
   async function doDisconnect() {
     if (!connectedRef.current) return;
+    clearCwdProbeTimers();
+    logInfo("term", `doDisconnect id=${sessionId}`);
     if (idleTimerRef.current) {
       clearTimeout(idleTimerRef.current);
       idleTimerRef.current = null;
