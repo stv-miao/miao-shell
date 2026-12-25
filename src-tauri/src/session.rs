@@ -15,7 +15,7 @@ use russh::client::{self, Config, Handle, Msg};
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelWriteHalf};
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::FileType;
+use russh_sftp::protocol::{FileAttributes, FileType};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
@@ -58,6 +58,28 @@ pub struct DownloadResult {
     pub ok: bool,
     /// 失败原因（成功时为 None）
     pub error: Option<String>,
+}
+
+/// 权限修改结果：递归过程中允许部分失败，前端据此区分全部成功与部分成功。
+#[derive(Debug, Clone, Serialize)]
+pub struct PermResult {
+    /// 成功修改的条目数
+    pub changed: u32,
+    /// 失败的条目数
+    pub failed: u32,
+    /// 首个失败原因（全部成功时为 None）
+    pub error: Option<String>,
+}
+
+/// 递归修改权限时作用的对象范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermScope {
+    /// 文件与目录
+    All,
+    /// 仅普通文件
+    Files,
+    /// 仅目录
+    Dirs,
 }
 
 /// 探测服务器公钥得到的指纹信息，回传给前端做首次信任确认。
@@ -320,11 +342,109 @@ d=$(readlink /proc/$fg/cwd 2>/dev/null)
 printf 'MSHELL_CWD:%s\n' "$d"
 "#;
 
+/// 目标机系统环境：供 AI 助手生成命令时了解远端 OS / shell / 已装工具，
+/// 避免生成 macOS/BSD 或 Ubuntu 专属写法，以及目标机未安装的命令。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RemoteEnv {
+    pub kernel: String,
+    pub arch: String,
+    pub release: String,
+    pub os: String,
+    pub os_id: String,
+    pub shell: String,
+    pub tools: Vec<String>,
+    /// 压缩成适合放进 LLM prompt 的一行环境描述（空串表示未探测到）
+    pub summary: String,
+}
+
+impl RemoteEnv {
+    /// 压缩成适合放进 LLM prompt 的一行环境描述；完全探测不到时返回空串。
+    pub fn to_prompt_text(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.kernel.is_empty() {
+            let mut k = self.kernel.clone();
+            if !self.release.is_empty() {
+                k.push(' ');
+                k.push_str(&self.release);
+            }
+            if !self.arch.is_empty() {
+                k.push_str(", ");
+                k.push_str(&self.arch);
+            }
+            parts.push(k);
+        }
+        if !self.os.is_empty() {
+            parts.push(self.os.clone());
+        } else if !self.os_id.is_empty() {
+            parts.push(format!("ID={}", self.os_id));
+        }
+        if !self.shell.is_empty() {
+            parts.push(format!("shell={}", self.shell));
+        }
+        if parts.is_empty() {
+            return String::new();
+        }
+        let mut s = format!("目标机系统：{}", parts.join(" / "));
+        if !self.tools.is_empty() {
+            s.push_str("；已确认可用工具：");
+            s.push_str(&self.tools.join(", "));
+        }
+        s
+    }
+}
+
+/// 只读探测目标机系统环境。POSIX sh 语法，输出统一以 `MSHELL_ENV:key=value` 标记，
+/// 不向交互 PTY 写任何字节。非 Linux / /proc 不可读时仍会尽量返回 uname 与工具清单。
+const ENV_PROBE_SCRIPT: &str = r#"export LC_ALL=C
+printf 'MSHELL_ENV:kernel=%s\n' "$(uname -s 2>/dev/null)"
+printf 'MSHELL_ENV:arch=%s\n' "$(uname -m 2>/dev/null)"
+printf 'MSHELL_ENV:release=%s\n' "$(uname -r 2>/dev/null)"
+if [ -r /etc/os-release ]; then
+  while IFS= read -r line; do
+    case $line in
+      PRETTY_NAME=*|ID=*|VERSION_ID=*) printf 'MSHELL_ENV:%s\n' "$line" ;;
+    esac
+  done < /etc/os-release
+fi
+p=$$
+while :; do
+  read -r comm 2>/dev/null </proc/$p/comm || break
+  case $comm in sshd*|dropbear*) break ;; esac
+  read -r s 2>/dev/null </proc/$p/stat || break
+  s=${s##*) }
+  set -- $s
+  [ "$2" -gt 1 ] 2>/dev/null || break
+  p=$2
+done
+kids=$(cat /proc/$p/task/*/children 2>/dev/null)
+if [ -z "$kids" ]; then
+  for f in /proc/[0-9]*/stat; do
+    read -r s 2>/dev/null <$f || continue
+    s=${s##*) }
+    set -- $s
+    [ "$2" = "$p" ] || continue
+    c=${f#/proc/}
+    kids="$kids ${c%/stat}"
+  done
+fi
+for c in $kids; do
+  read -r s 2>/dev/null </proc/$c/stat || continue
+  s=${s##*) }
+  set -- $s
+  [ "$5" = 0 ] && continue
+  sh=$(readlink /proc/$c/exe 2>/dev/null)
+  printf 'MSHELL_ENV:shell=%s\n' "${sh##*/}"
+  break
+done
+for c in bash zsh sh git docker podman systemctl journalctl nginx java javac python3 python node npm curl wget jq rg grep sed awk find tar rsync zip unzip lsof ss netstat ps top htop vim mysql redis-cli; do
+  command -v "$c" >/dev/null 2>&1 && printf 'MSHELL_ENV:tool=%s\n' "$c"
+done
+exit 0
+"#;
+
 impl SshSession {
-    /// 从独立 exec 通道读取交互 shell 的当前工作目录。
-    /// 5 秒超时保护；探测不到时返回 Ok(None)（非 Linux / hidepid / 自定义 sshd 等场景）。
-    pub async fn probe_cwd(&self) -> Result<Option<String>, String> {
-        let started = std::time::Instant::now();
+    /// 在独立 exec 通道执行只读探测脚本，5 秒超时保护。
+    async fn exec_probe(&self, script: &str, tag: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             let mut channel = self
                 .handle
@@ -332,9 +452,9 @@ impl SshSession {
                 .await
                 .map_err(|e| format!("打开 exec 通道失败: {e}"))?;
             channel
-                .exec(true, CWD_PROBE_SCRIPT)
+                .exec(true, script)
                 .await
-                .map_err(|e| format!("执行 cwd 探测失败: {e}"))?;
+                .map_err(|e| format!("执行 {tag} 探测失败: {e}"))?;
             let mut out = Vec::new();
             let mut err = Vec::new();
             while let Some(msg) = channel.wait().await {
@@ -350,18 +470,24 @@ impl SshSession {
         })
         .await;
 
-        let (out, err) = match result {
-            Ok(Ok(pair)) => pair,
+        match result {
+            Ok(Ok(pair)) => Ok(pair),
             Ok(Err(e)) => {
-                crate::logger::log("WARN", "cwd_probe", &format!("failed err={e}"));
-                return Err(e);
+                crate::logger::log("WARN", tag, &format!("failed err={e}"));
+                Err(e)
             }
             Err(_) => {
-                crate::logger::log("WARN", "cwd_probe", "timeout 5s");
-                return Err("cwd 探测超时".to_string());
+                crate::logger::log("WARN", tag, "timeout 5s");
+                Err(format!("{tag} 探测超时"))
             }
-        };
+        }
+    }
 
+    /// 从独立 exec 通道读取交互 shell 的当前工作目录。
+    /// 5 秒超时保护；探测不到时返回 Ok(None)（非 Linux / hidepid / 自定义 sshd 等场景）。
+    pub async fn probe_cwd(&self) -> Result<Option<String>, String> {
+        let started = std::time::Instant::now();
+        let (out, err) = self.exec_probe(CWD_PROBE_SCRIPT, "cwd_probe").await?;
         let text = String::from_utf8_lossy(&out);
         let dir = text
             .lines()
@@ -386,6 +512,57 @@ impl SshSession {
             ),
         );
         Ok(dir)
+    }
+
+    /// 通过独立 exec 通道只读探测目标机系统环境（内核/发行版/shell/可用工具）。
+    /// 探测失败不抛错给前端，返回空结构即可，AI 仍可正常生成命令。
+    pub async fn probe_env(&self) -> RemoteEnv {
+        let started = std::time::Instant::now();
+        let (out, err) = match self.exec_probe(ENV_PROBE_SCRIPT, "env_probe").await {
+            Ok(pair) => pair,
+            Err(_) => return RemoteEnv::default(),
+        };
+        let text = String::from_utf8_lossy(&out);
+        let mut env = RemoteEnv::default();
+        for line in text.lines() {
+            let Some(kv) = line.strip_prefix("MSHELL_ENV:") else {
+                continue;
+            };
+            let Some((k, v)) = kv.split_once('=') else {
+                continue;
+            };
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            if v.is_empty() {
+                continue;
+            }
+            match k {
+                "kernel" => env.kernel = v.to_string(),
+                "arch" => env.arch = v.to_string(),
+                "release" => env.release = v.to_string(),
+                "os" | "PRETTY_NAME" => env.os = v.to_string(),
+                "ID" => env.os_id = v.to_string(),
+                "shell" => env.shell = v.to_string(),
+                "tool" => {
+                    if !env.tools.iter().any(|t| t == v) {
+                        env.tools.push(v.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        env.summary = env.to_prompt_text();
+        crate::logger::log(
+            "DEBUG",
+            "env_probe",
+            &format!(
+                "elapsed={:?} out={} err={} summary={}",
+                started.elapsed(),
+                out.len(),
+                err.len(),
+                env.summary
+            ),
+        );
+        env
     }
 
     /// 在已有 SSH 连接上开一个独立的 SFTP 子系统会话。
@@ -609,6 +786,53 @@ impl SshSession {
         result
     }
 
+    /// 修改远程文件或目录的 Unix 权限（低 9 位 rwx）。
+    ///
+    /// `recursive=true` 时遍历目标目录的子树，按 `scope` 过滤要修改的条目；
+    /// 符号链接在递归中跳过，避免跟随链接越出目标子树或形成环。
+    /// 遍历采用自底向上的顺序（先子项后父目录），避免先收紧父目录执行位
+    /// 导致后续无法进入子目录。目标自身始终按所选权限修改。
+    pub async fn sftp_set_permissions(
+        &self,
+        path: &str,
+        mode: u32,
+        recursive: bool,
+        scope: &str,
+    ) -> Result<PermResult, String> {
+        if mode > 0o777 {
+            return Err("权限值超出范围".to_string());
+        }
+        let scope = match scope {
+            "all" => PermScope::All,
+            "files" => PermScope::Files,
+            "dirs" => PermScope::Dirs,
+            _ => return Err(format!("未知的递归范围: {scope}")),
+        };
+        let sftp = self.open_sftp().await?;
+        let remote = path.to_string();
+        let mut result = PermResult {
+            changed: 0,
+            failed: 0,
+            error: None,
+        };
+
+        // 目标自身失败时直接返回，不继续递归
+        apply_permissions(&sftp, &remote, mode).await?;
+        result.changed += 1;
+
+        if recursive {
+            let meta = sftp
+                .metadata(&remote)
+                .await
+                .map_err(|e| format!("读取目录信息失败: {e}"))?;
+            if meta.file_type().is_dir() {
+                change_tree_permissions(&sftp, &remote, mode, scope, &mut result).await;
+            }
+        }
+        let _ = sftp.close().await;
+        Ok(result)
+    }
+
     /// 把远程文件或目录下载到本地目录。
     ///
     /// `remote_path` 为远程文件或目录绝对路径，`local_dir` 为本地保存目录；
@@ -647,6 +871,76 @@ impl SshSession {
             ok: result.is_ok(),
             error: result.err(),
         }])
+    }
+}
+
+/// 修改单个远端条目的低 9 位权限，保留文件类型位及 setuid/setgid/sticky 特殊位。
+async fn apply_permissions(sftp: &SftpSession, path: &str, mode: u32) -> Result<(), String> {
+    let meta = sftp
+        .metadata(path)
+        .await
+        .map_err(|e| format!("读取 {path} 权限失败: {e}"))?;
+    let mut attrs = FileAttributes::empty();
+    attrs.permissions = Some((meta.permissions.unwrap_or(0) & !0o777) | mode);
+    sftp.set_metadata(path, attrs)
+        .await
+        .map_err(|e| format!("修改 {path} 权限失败: {e}"))
+}
+
+/// 自底向上遍历 `root` 子树并按 `scope` 修改权限；单项失败不中断，累计到 `result`。
+async fn change_tree_permissions(
+    sftp: &SftpSession,
+    root: &str,
+    mode: u32,
+    scope: PermScope,
+    result: &mut PermResult,
+) {
+    // 显式栈保存 (路径, 类型, 是否已展开)；目录先压入“处理自身”标记，
+    // 再压入子项，从而保证子项先于父目录被处理。
+    let mut stack = vec![(root.to_string(), FileType::Dir, false)];
+    while let Some((path, ft, expanded)) = stack.pop() {
+        if ft.is_dir() && !expanded {
+            stack.push((path.clone(), ft, true));
+            match sftp.read_dir(&path).await {
+                Ok(entries) => {
+                    for entry in entries {
+                        let name = entry.file_name();
+                        if name == "." || name == ".." {
+                            continue;
+                        }
+                        let child_ft = entry.file_type();
+                        // 不跟随符号链接，避免递归越界或成环
+                        if child_ft.is_symlink() {
+                            continue;
+                        }
+                        stack.push((entry.path(), child_ft, false));
+                    }
+                }
+                Err(e) => {
+                    result.failed += 1;
+                    if result.error.is_none() {
+                        result.error = Some(format!("读取目录 {path} 失败: {e}"));
+                    }
+                }
+            }
+            continue;
+        }
+        let matched = match scope {
+            PermScope::All => true,
+            PermScope::Files => ft.is_file(),
+            PermScope::Dirs => ft.is_dir(),
+        };
+        if matched {
+            match apply_permissions(sftp, &path, mode).await {
+                Ok(()) => result.changed += 1,
+                Err(e) => {
+                    result.failed += 1;
+                    if result.error.is_none() {
+                        result.error = Some(e);
+                    }
+                }
+            }
+        }
     }
 }
 

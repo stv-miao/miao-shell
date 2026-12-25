@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="miao-shell app icon">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1B2A45"/>
+      <stop offset="0.55" stop-color="#111B2E"/>
+      <stop offset="1" stop-color="#0A101C"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.72" cy="0.62" r="0.55">
+      <stop offset="0" stop-color="#4CE3C2" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#4CE3C2" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#tile)"/>
+  <rect width="512" height="512" rx="112" fill="url(#glow)"/>
+  <rect x="7" y="7" width="498" height="498" rx="105" fill="none" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="2"/>
+  <g transform="translate(16,-30)" fill="none" stroke-width="40" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 84 352 V 268 C 84 236 103 218 129 218 C 155 218 174 236 174 268 V 352 M 174 268 C 174 236 193 218 219 218 C 245 218 264 236 264 268 V 344" stroke="#F3F7FF"/>
+    <path d="M 400 318 C 400 284 312 278 312 248 C 312 218 370 208 396 234" stroke="#101B2E" stroke-width="58"/>
+    <path d="M 264 344 C 296 368 400 354 400 318 C 400 284 312 278 312 248 C 312 218 370 208 396 234" stroke="#4CE3C2"/>
+  </g>
+</svg>

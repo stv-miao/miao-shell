@@ -10,12 +10,15 @@ use serde_json::json;
 
 /// 系统提示词：约束模型只输出一条可直接执行的命令，不夹带解释或 Markdown。
 const SYSTEM_PROMPT: &str = "\
-你是一个终端命令生成助手。根据用户需求和当前工作目录，生成一条最合适的 shell 命令。\
+你是一个终端命令生成助手。根据用户需求和目标机环境，生成一条最合适的 shell 命令。\
 严格要求：\
 1. 只输出命令本身，不要任何解释、注释、标题或 Markdown 代码块。\
 2. 只输出单行命令；如需组合操作用 && 或 ; 连接。\
-3. 优先使用 POSIX 通用命令；除非用户明确指定，不要使用交互式程序。\
-4. 如果用户需求无法用一条命令完成，输出一条最接近的、安全的命令。\
+3. 严格针对给定的目标机系统与交互 shell 生成命令：只使用其中已确认可用的工具；\
+不要输出 macOS/BSD 或 Ubuntu 等其它系统专属的参数与命令（除非目标机就是该系统）。\
+4. 路径或参数含空格、中文、特殊字符时用单引号正确包裹；需要特权时显式使用 sudo。\
+5. 优先使用 POSIX 通用命令；除非用户明确指定，不要使用交互式程序。\
+6. 如果用户需求无法用一条命令完成，输出一条最接近的、安全的命令。\
 不要输出除命令以外的任何内容。";
 
 /// 截断错误响应体，避免把整页 HTML 塞进提示。
@@ -87,6 +90,7 @@ pub fn generate_command(
     model: &str,
     prompt: &str,
     cwd: &str,
+    env: &str,
 ) -> Result<String, String> {
     let base_url = base_url.trim().trim_end_matches('/');
     if base_url.is_empty() {
@@ -109,11 +113,27 @@ pub fn generate_command(
         format!("{base_url}/chat/completions")
     };
 
-    let user_content = if cwd.trim().is_empty() {
-        format!("用户需求：{prompt}")
-    } else {
-        format!("当前工作目录：{cwd}\n用户需求：{prompt}")
-    };
+    let mut user_content = String::new();
+    if !env.trim().is_empty() {
+        user_content.push_str(env.trim());
+        user_content.push('\n');
+    }
+    if !cwd.trim().is_empty() {
+        user_content.push_str(&format!("当前工作目录：{}\n", cwd.trim()));
+    }
+    user_content.push_str(&format!("用户需求：{}", prompt.trim()));
+
+    crate::logger::log(
+        "INFO",
+        "ai",
+        &format!(
+            "generate model={} cwd={} env={} prompt={}",
+            model.trim(),
+            cwd.trim(),
+            env.trim(),
+            brief(prompt, 120)
+        ),
+    );
 
     // ureq 2.x 的 native-tls feature 仅提供适配器，需显式构造 Agent 注册 TLS 后端；
     // crate 级的 ureq::post() 不会自动启用它，否则 HTTPS 报 "no TLS backend configured"。
@@ -180,6 +200,11 @@ pub fn generate_command(
     if command.is_empty() {
         return Err("模型返回了空命令，请换个说法重试".into());
     }
+    crate::logger::log(
+        "DEBUG",
+        "ai",
+        &format!("raw={} command={}", brief(content, 240), brief(&command, 240)),
+    );
     Ok(command)
 }
 
@@ -201,10 +226,10 @@ mod tests {
 
     #[test]
     fn empty_config_rejected() {
-        assert!(generate_command("", "key", "model", "hi", "").is_err());
-        assert!(generate_command("https://x", "", "model", "hi", "").is_err());
-        assert!(generate_command("https://x", "key", "", "hi", "").is_err());
-        assert!(generate_command("https://x", "key", "model", "", "").is_err());
+        assert!(generate_command("", "key", "model", "hi", "", "").is_err());
+        assert!(generate_command("https://x", "", "model", "hi", "", "").is_err());
+        assert!(generate_command("https://x", "key", "", "hi", "", "").is_err());
+        assert!(generate_command("https://x", "key", "model", "", "", "").is_err());
     }
 
     #[test]
@@ -232,7 +257,7 @@ mod tests {
         let key = std::env::var("MIAO_AI_KEY").expect("请设置 MIAO_AI_KEY");
         let url = std::env::var("MIAO_AI_URL").unwrap_or_else(|_| "https://open.bigmodel.cn/api/paas/v4".into());
         let model = std::env::var("MIAO_AI_MODEL").unwrap_or_else(|_| "glm-4.7-flash".into());
-        let cmd = generate_command(&url, &key, &model, "列出当前目录下的所有文件", "/tmp")
+        let cmd = generate_command(&url, &key, &model, "列出当前目录下的所有文件", "/tmp", "")
             .expect("真实 API 调用失败");
         assert!(!cmd.is_empty(), "返回了空命令");
         eprintln!("生成的命令: {cmd}");

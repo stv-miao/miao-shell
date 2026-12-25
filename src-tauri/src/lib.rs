@@ -251,6 +251,13 @@ async fn ssh_probe_cwd(state: State<'_, AppState>, id: String) -> Result<Option<
     sess.probe_cwd().await
 }
 
+/// 只读探测目标机系统环境（OS / shell / 可用工具），供 AI 助手生成命令时作上下文
+#[tauri::command]
+async fn ssh_probe_env(state: State<'_, AppState>, id: String) -> Result<session::RemoteEnv, String> {
+    let sess = state.get_session(&id).await?;
+    Ok(sess.probe_env().await)
+}
+
 /// 列出远程目录内容
 #[tauri::command]
 async fn sftp_list(
@@ -302,8 +309,9 @@ fn ai_generate_command(
     model: String,
     prompt: String,
     cwd: String,
+    env: String,
 ) -> Result<String, String> {
-    ai::generate_command(&base_url, &api_key, &model, &prompt, &cwd)
+    ai::generate_command(&base_url, &api_key, &model, &prompt, &cwd, &env)
 }
 
 /// 外部编辑器：下载远程文件到临时目录并用本机程序打开。
@@ -375,6 +383,20 @@ async fn sftp_remove(
 ) -> Result<(), String> {
     let sess = state.get_session(&id).await?;
     sess.sftp_remove(&path, is_dir).await
+}
+
+/// 修改远程文件或目录的 Unix 权限，可按范围递归作用于子项
+#[tauri::command]
+async fn sftp_set_permissions(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+    mode: u32,
+    recursive: bool,
+    scope: String,
+) -> Result<session::PermResult, String> {
+    let sess = state.get_session(&id).await?;
+    sess.sftp_set_permissions(&path, mode, recursive, &scope).await
 }
 
 /// 下载远程文件或目录到本地目录
@@ -457,12 +479,14 @@ pub fn run() {
             ssh_write,
             ssh_resize,
             ssh_probe_cwd,
+            ssh_probe_env,
             ssh_disconnect,
             sftp_list,
             sftp_home,
             sftp_upload,
             sftp_rename,
             sftp_remove,
+            sftp_set_permissions,
             sftp_download,
             editor_open_file,
             editor_list,

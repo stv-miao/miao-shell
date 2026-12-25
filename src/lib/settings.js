@@ -314,6 +314,8 @@ export const DEFAULT_SETTINGS = {
   customCommands: [],
   // 是否启用常用命令：关闭后终端右上角的悬浮按钮不再显示
   quickCommandsEnabled: true,
+  // 是否启用命令提示：关闭后终端不再弹出候选浮层，按键全部原样转发远端
+  completionEnabled: true,
   // 会话有效期（分钟）：用户无操作超过该时长自动断开；0 表示一直保持
   sessionTimeout: 0,
   // 智能助手：总开关 + 模型列表（{ id, name, baseUrl, apiKey, model }[]）+ 当前选用模型 id
@@ -381,6 +383,10 @@ export function loadSettings() {
         typeof data.quickCommandsEnabled === "boolean"
           ? data.quickCommandsEnabled
           : DEFAULT_SETTINGS.quickCommandsEnabled,
+      completionEnabled:
+        typeof data.completionEnabled === "boolean"
+          ? data.completionEnabled
+          : DEFAULT_SETTINGS.completionEnabled,
       sessionTimeout: VALID_SESSION_TIMEOUTS.has(data.sessionTimeout)
         ? data.sessionTimeout
         : DEFAULT_SETTINGS.sessionTimeout,

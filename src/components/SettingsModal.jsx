@@ -17,7 +17,7 @@ import {
 /**
  * 设置弹窗：左侧导航 + 右侧内容区的分栏结构。
  *
- * 五个设置页：常规（主题/会话有效期/字体）、常用命令、智能助手、下载、关于。
+ * 五个设置页：常规设置（主题/会话有效期/字体）、命令管理、智能助手、下载、关于。
  * 全部设置项通过 onChange 即时写回 App 层 settings 并持久化（无独立“保存”按钮）。
  *
  * 编辑态设计：常用命令/AI 模型表格用 editingCell 记录正在编辑的单元格，
@@ -29,8 +29,8 @@ import {
  * @param onClose  关闭弹窗
  */
 const SECTIONS = [
-  { key: "general", label: "常规", Icon: IconSettings },
-  { key: "commands", label: "常用命令", Icon: IconTerminal },
+  { key: "general", label: "常规设置", Icon: IconSettings },
+  { key: "commands", label: "命令管理", Icon: IconTerminal },
   { key: "assistant", label: "智能助手", Icon: IconSparkle },
   { key: "download", label: "下载", Icon: IconDownload },
   { key: "about", label: "关于", Icon: IconInfo },
@@ -519,7 +519,21 @@ export default function SettingsModal({ open, settings, onChange, onClose }) {
 
             {section === "commands" && (
               <>
-                <div className="settings-group-title">常用命令</div>
+                <div className="settings-group-title">命令管理</div>
+                <div className="settings-field">
+                  <div className="settings-field-label">启动命令提示</div>
+                  <div className="settings-field-desc">
+                    开启后，终端输入时自动弹出候选（内置词库、历史与自定义命令），支持 Tab 补全、↑↓ 选择、Esc 关闭
+                  </div>
+                  <label className="settings-checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={settings.completionEnabled !== false}
+                      onChange={(e) => update({ completionEnabled: e.target.checked })}
+                    />
+                    <span>开启命令提示功能</span>
+                  </label>
+                </div>
                 <div className="settings-field">
                   <div className="settings-field-label">启用常用命令</div>
                   <div className="settings-field-desc">

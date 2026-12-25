@@ -1,20 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { sftpList, sftpUpload, sftpRename, sftpRemove, editorOpenFile } from "../lib/ssh.js";
+import { sftpList, sftpUpload, sftpRename, sftpRemove, sftpSetPermissions, editorOpenFile } from "../lib/ssh.js";
 import { getSystemDownloadDir } from "../lib/settings.js";
 import {
-  IconFolder, IconRefresh, IconChevronRight, IconClose,
+  IconFolder, IconFile, IconRefresh, IconChevronRight, IconClose, IconLock,
   IconCopy, IconEdit, IconTrash, IconUpload, IconDownload, IconCheck, IconAlert,
 } from "./Icons.jsx";
 
 /**
  * SFTP 文件浏览器：展示当前远程目录内容，并提供完整的右键操作。
  *
- * 支持的操作：刷新、复制路径、重命名、删除、上传（文件/目录）、下载（可确认保存位置）。
+ * 支持的操作：刷新、复制路径、重命名、文件权限、删除、上传（文件/目录）、下载（可确认保存位置）。
  * 每个文件行和表格空白区都带 data-drop-* 属性，供 useFileDrop 实现拖放上传定位。
  *
- * 状态组织：多个互不相同的弹框各自用一个 state 对象表示（renameState/deleteState/
- * uploadOpen/downloadState），避免用一个枚举 state 承载不同结构的数据。
+ * 状态组织：多个互不相同的弹框各自用一个 state 对象表示（renameState/permState/
+ * deleteState/uploadOpen/downloadState），避免用一个枚举 state 承载不同结构的数据。
  * busy 统一锁住所有破坏性操作，防止并发点击。
  *
  * @param sessionId      当前 SSH 会话 id
@@ -45,13 +45,32 @@ function formatSize(bytes, isDir) {
 function FileIcon({ kind }) {
   if (kind === "dir") return <span className="file-icon dir"><IconFolder size={14} /></span>;
   if (kind === "symlink") return <span className="file-icon link">↗</span>;
-  return <span className="file-icon file">▪</span>;
+  return <span className="file-icon file"><IconFile size={14} /></span>;
 }
 
 /** 拼接远程路径 */
 function joinPath(parent, name) {
   if (!parent || parent === "/") return `/${name}`;
   return `${parent.replace(/\/$/, "")}/${name}`;
+}
+
+/** 权限字符分组（低 9 位 rwx 的位移） */
+const PERM_GROUPS = [
+  { key: "owner", label: "所有者", shift: 6 },
+  { key: "group", label: "组", shift: 3 },
+  { key: "other", label: "其他", shift: 0 },
+];
+
+/** 权限字符串（如 drwxr-xr-x）→ 低 9 位权限值；无法解析时回退 0o644 */
+function parsePermMode(perms) {
+  const s = String(perms || "");
+  const bits = /^[dlcbps-]/.test(s) ? s.slice(1, 10) : s.slice(0, 9);
+  if (bits.length < 9) return 0o644;
+  let mode = 0;
+  for (let i = 0; i < 9; i++) {
+    if ("rwx".includes(bits[i])) mode |= 1 << (8 - i);
+  }
+  return mode;
 }
 
 /** 复制文本到剪贴板，带 textarea 回退以兼容无 clipboard API 的环境 */
@@ -107,6 +126,7 @@ const CONTEXT_ITEMS = [
   { key: "copyPath", label: "复制路径", Icon: IconCopy },
   { key: "open", label: "打开文件", Icon: IconEdit, needsTarget: true, fileOnly: true },
   { key: "rename", label: "重命名", Icon: IconEdit, needsTarget: true },
+  { key: "permissions", label: "文件权限", Icon: IconLock, needsTarget: true },
   { key: "delete", label: "删除", Icon: IconTrash, danger: true, needsTarget: true },
   { key: "upload", label: "上传", Icon: IconUpload },
   { key: "download", label: "下载", Icon: IconDownload, needsTarget: true },
@@ -125,6 +145,7 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
   const [renameState, setRenameState] = useState(null); // { name, value }
   // 每次打开重命名递增，仅用于触发一次 focus+select；输入时 value 变化不会改变它
   const [renameOpenToken, setRenameOpenToken] = useState(0);
+  const [permState, setPermState] = useState(null); // { name, kind, path, mode, recursive, scope }
   const [deleteState, setDeleteState] = useState(null); // { name, kind }
   const [uploadOpen, setUploadOpen] = useState(false);
   const [downloadState, setDownloadState] = useState(null); // { name, kind, remotePath, dir }
@@ -219,6 +240,16 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
     } else if (key === "rename") {
       setRenameState({ name: item.name, value: item.name });
       setRenameOpenToken((n) => n + 1);
+    } else if (key === "permissions") {
+      const entry = entries.find((e) => e.name === item.name);
+      setPermState({
+        name: item.name,
+        kind: item.kind,
+        path: fullPath,
+        mode: parsePermMode(entry?.permissions),
+        recursive: false,
+        scope: "all",
+      });
     } else if (key === "delete") {
       setDeleteState({ name: item.name, kind: item.kind });
     } else if (key === "upload") {
@@ -270,6 +301,43 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
       load();
     } catch (e) {
       setNotice({ ok: false, text: typeof e === "string" ? e : String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 执行权限修改：目录可勾选递归设置子目录并指定作用范围 */
+  const doSetPermissions = async () => {
+    if (!permState) return;
+    setBusy(true);
+    try {
+      const res = await sftpSetPermissions(
+        sessionId,
+        permState.path,
+        permState.mode,
+        permState.kind === "dir" && permState.recursive,
+        permState.scope,
+      );
+      const changed = res?.changed ?? 0;
+      const failed = res?.failed ?? 0;
+      setNotice(
+        failed > 0
+          ? {
+              ok: false,
+              text: `权限更新部分失败：成功 ${changed}，失败 ${failed}${res?.error ? `（${res.error}）` : ""}`,
+            }
+          : {
+              ok: true,
+              text: permState.kind === "dir" && permState.recursive
+                ? `权限已更新（共 ${changed} 项）`
+                : "权限已更新",
+            },
+      );
+      setPermState(null);
+      load();
+    } catch (e) {
+      setNotice({ ok: false, text: typeof e === "string" ? e : e?.message || "修改权限失败" });
+      setPermState(null);
     } finally {
       setBusy(false);
     }
@@ -404,7 +472,7 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
           className="context-menu file-context-menu"
           style={{
             left: Math.max(4, Math.min(menu.x, window.innerWidth - 160)),
-            top: Math.max(4, Math.min(menu.y, window.innerHeight - 260)),
+            top: Math.max(4, Math.min(menu.y, window.innerHeight - 300)),
           }}
         >
           {CONTEXT_ITEMS.map(({ key, label, Icon, danger, needsTarget, fileOnly }) => {
@@ -454,6 +522,90 @@ export default function FileBrowser({ sessionId, connected, path, onNavigate, re
             <div className="modal-footer">
               <button className="btn-secondary" onClick={() => setRenameState(null)}>取消</button>
               <button className="btn-primary" onClick={doRename} disabled={busy || !renameState.value.trim()}>完成</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 修改权限弹框：文件夹额外提供“递归设置子目录”与作用范围 */}
+      {permState && (
+        <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && setPermState(null)}>
+          <div className="modal file-dialog perm-dialog">
+            <div className="modal-header">
+              <span>修改文件权限</span>
+              <button className="icon-btn" onClick={() => setPermState(null)}><IconClose size={14} /></button>
+            </div>
+            <div className="modal-body perm-body">
+              <div className="perm-target" title={permState.path}>
+                <FileIcon kind={permState.kind} />
+                <span>{permState.name}</span>
+              </div>
+              {PERM_GROUPS.map(({ key, label, shift }) => (
+                <div className="perm-group" key={key}>
+                  <div className="perm-group-label">{label}</div>
+                  <div className="perm-flags">
+                    {[
+                      { bit: 0o4, label: "读取" },
+                      { bit: 0o2, label: "写入" },
+                      { bit: 0o1, label: "执行" },
+                    ].map(({ bit, label: flagLabel }) => {
+                      const mask = bit << shift;
+                      return (
+                        <label className="perm-flag" key={flagLabel}>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(permState.mode & mask)}
+                            disabled={busy}
+                            onChange={(e) =>
+                              setPermState((s) => ({
+                                ...s,
+                                mode: e.target.checked ? s.mode | mask : s.mode & ~mask,
+                              }))
+                            }
+                          />
+                          <span>{flagLabel}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+              {permState.kind === "dir" && (
+                <div className="perm-recursive">
+                  <label className="perm-recursive-toggle">
+                    <input
+                      type="checkbox"
+                      checked={permState.recursive}
+                      disabled={busy}
+                      onChange={(e) => setPermState((s) => ({ ...s, recursive: e.target.checked }))}
+                    />
+                    <span>递归设置子目录</span>
+                  </label>
+                  <div className="perm-scope-list">
+                    {[
+                      { value: "all", label: "文件和目录" },
+                      { value: "files", label: "文件" },
+                      { value: "dirs", label: "目录" },
+                    ].map(({ value, label }) => (
+                      <label className={`perm-scope${permState.recursive ? "" : " disabled"}`} key={value}>
+                        <input
+                          type="radio"
+                          name="perm-scope"
+                          value={value}
+                          checked={permState.scope === value}
+                          disabled={!permState.recursive || busy}
+                          onChange={() => setPermState((s) => ({ ...s, scope: value }))}
+                        />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button className="btn-secondary" onClick={() => setPermState(null)}>取消</button>
+              <button className="btn-primary" onClick={doSetPermissions} disabled={busy}>确定</button>
             </div>
           </div>
         </div>

@@ -32,6 +32,11 @@ export function sshProbeCwd(id) {
   return invoke("ssh_probe_cwd", { id });
 }
 
+/** 只读探测目标机系统环境（OS / shell / 可用工具），供 AI 助手使用 */
+export function sshProbeEnv(id) {
+  return invoke("ssh_probe_env", { id });
+}
+
 /** 断开会话 */
 export function sshDisconnect(id) {
   return invoke("ssh_disconnect", { id });
@@ -137,6 +142,19 @@ export function sftpRemove(id, path, isDir) {
 }
 
 /**
+ * 修改远程文件或目录的 Unix 权限。
+ * @param {string} id 会话 id
+ * @param {string} path 远程绝对路径
+ * @param {number} mode 低 9 位权限值（0~0o777）
+ * @param {boolean} recursive 是否递归作用于子项（仅目录有效）
+ * @param {"all"|"files"|"dirs"} scope 递归范围：全部 / 仅文件 / 仅目录
+ * @returns {Promise<{changed:number, failed:number, error:string|null}>}
+ */
+export function sftpSetPermissions(id, path, mode, recursive, scope) {
+  return invoke("sftp_set_permissions", { id, path, mode, recursive, scope });
+}
+
+/**
  * 下载远程文件或目录到本地目录（目录会递归下载）。
  * @param {string} id - 会话 id
  * @param {string} remotePath - 远程文件或目录绝对路径
@@ -166,7 +184,7 @@ export function cryptoDecrypt(payload) {
 
 /**
  * AI 助手：把自然语言转换成一条 shell 命令（由后端代理调用 LLM API）。
- * @param {object} cfg - { baseUrl, apiKey, model, prompt, cwd }
+ * @param {object} cfg - { baseUrl, apiKey, model, prompt, cwd, env }
  * @returns {Promise<string>} 生成的命令文本
  */
 export function aiGenerateCommand(cfg) {

@@ -93,27 +93,6 @@ svg { display: block; flex-shrink: 0; }
   user-select: none;
 }
 .toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 4px; }
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  margin-right: 8px;
-  user-select: none;
-}
-.brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  background: var(--accent);
-  border-radius: 6px;
-  font-size: 14px;
-  font-weight: 700;
-  color: #fff;
-  letter-spacing: -0.5px;
-}
-.brand-name { font-size: 13px; font-weight: 600; color: var(--text); letter-spacing: 0.2px; }
 .toolbar-divider { width: 1px; height: 20px; background: var(--border); margin: 0 6px; }
 .tool-btn {
   display: inline-flex;
@@ -677,7 +656,7 @@ svg { display: block; flex-shrink: 0; }
 .col-owner { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-icon { display: inline-flex; align-items: center; justify-content: center; width: 16px; }
 .file-icon.dir { color: var(--warning); }
-.file-icon.file { color: var(--text-faint); font-size: 16px; }
+.file-icon.file { color: var(--text-dim); font-size: 16px; }
 .file-icon.link { color: var(--accent); }
 .sftp-empty { padding: 24px 14px; text-align: center; color: var(--text-faint); font-size: 12px; }
 .sftp-empty.error { color: var(--danger); }
@@ -871,12 +850,13 @@ svg { display: block; flex-shrink: 0; }
   border-radius: 10px;
   background: var(--accent-soft);
 }
-.ai-cwd {
-  margin-left: auto;
+.ai-cwd, .ai-env {
   max-width: 320px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-family: "Cascadia Code", Consolas, monospace;
 }
+.ai-cwd { margin-left: auto; }
+.ai-env { max-width: 240px; }
 /* 命令区常驻预留：固定高度，生成前后/长命令都不撑高浮层，内容在内部滚动 */
 .ai-result-slot { flex: 0 0 104px; height: 104px; display: flex; flex-direction: column; overflow: hidden; }
 .ai-result-placeholder {
@@ -1364,6 +1344,57 @@ svg { display: block; flex-shrink: 0; }
   cursor: default;
 }
 .file-dialog .readonly-input:focus { border-color: var(--border) !important; box-shadow: none !important; }
+
+/* 修改权限弹框：宽度继承 .file-dialog，与重命名弹框一致 */
+.perm-body { padding: 18px 20px 16px; gap: 0; }
+.perm-target {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 17px; font-weight: 600; color: var(--text);
+  margin-bottom: 12px;
+}
+.perm-target .file-icon { flex: 0 0 auto; width: 18px; height: 18px; }
+.perm-target span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.perm-group { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.perm-group-label { width: 60px; text-align: center; font-size: 12px; color: var(--text); }
+.perm-flags { display: flex; align-items: center; gap: 24px; padding-left: 34px; }
+/* .perm-body 前缀提升特异性，覆盖 .modal-body label/input 的纵向布局与输入框样式 */
+.perm-body .perm-flag,
+.perm-body .perm-recursive-toggle,
+.perm-body .perm-scope {
+  display: inline-flex; flex-direction: row; align-items: center; gap: 8px;
+  font-size: 12px; color: var(--text); cursor: pointer;
+  white-space: nowrap;
+}
+.perm-body input[type="checkbox"],
+.perm-body input[type="radio"] {
+  appearance: none; -webkit-appearance: none;
+  width: 15px; height: 15px; margin: 0; padding: 0;
+  border: 1px solid var(--border); background: var(--bg-input);
+  display: inline-grid; place-content: center; cursor: pointer;
+}
+.perm-body input[type="checkbox"] { border-radius: 3px; }
+.perm-body input[type="radio"] { border-radius: 50%; }
+.perm-body input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+.perm-body input[type="checkbox"]:checked::after {
+  content: ""; width: 8px; height: 5px;
+  border-left: 2px solid #fff; border-bottom: 2px solid #fff;
+  transform: rotate(-45deg) translate(1px, -1px);
+}
+.perm-body input[type="radio"]:checked { border-color: var(--accent); }
+.perm-body input[type="radio"]:checked::after {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
+}
+.perm-body input[type="checkbox"]:focus,
+.perm-body input[type="radio"]:focus { box-shadow: none; outline: none; }
+.perm-recursive { display: flex; flex-direction: column; gap: 14px; margin-top: 2px; }
+.perm-body .perm-recursive-toggle { gap: 12px; }
+.perm-scope-list { display: flex; align-items: center; gap: 22px; }
+.perm-body .perm-scope.disabled { color: var(--text-faint); cursor: not-allowed; }
+.perm-body .perm-scope.disabled input { cursor: not-allowed; }
+.perm-body .perm-scope.disabled input[type="radio"]:checked { border-color: var(--text-faint); }
+.perm-body .perm-scope.disabled input[type="radio"]:checked::after { background: var(--text-faint); }
+.perm-body .perm-scope.disabled span { color: var(--text-faint); }
+
 .btn-danger { background: var(--danger); color: #fff; border-color: var(--danger) !important; }
 .btn-danger:hover:not(:disabled) { filter: brightness(1.08); }
 .btn-danger:disabled { opacity: 0.5; cursor: not-allowed; }

@@ -15,6 +15,7 @@ import {
   sshWrite,
   sshResize,
   sshProbeCwd,
+  sshProbeEnv,
   sshDisconnect,
   onOutput,
   onClosed,
@@ -166,6 +167,8 @@ export default function TerminalTab({
   // 当前远端工作目录：OSC 1337/7 被动上报 + exec 通道只读 /proc 探测，
   // 供 AI 助手生成命令时作上下文。全程不向交互 PTY 注入任何命令。
   const cwdRef = useRef("");
+  // 目标机系统环境（OS / shell / 可用工具）摘要：连接后探测一次，传给 AI 助手
+  const [remoteEnv, setRemoteEnv] = useState("");
 
   const applyCwd = (dir) => {
     if (!dir || dir === cwdRef.current) return;
@@ -266,6 +269,11 @@ export default function TerminalTab({
   }, []);
   resetCompletionRef.current = resetCompletion;
 
+  // 设置里关闭命令提示时立即清空候选，避免残留浮层
+  useEffect(() => {
+    if (settings?.completionEnabled === false) resetCompletion();
+  }, [settings?.completionEnabled, resetCompletion]);
+
   // 根据当前输入行刷新候选（自定义命令随 settings 动态生效）
   const refreshSuggestions = useCallback(() => {
     const list = getSuggestions(lineBufferRef.current, settingsRef.current?.customCommands);
@@ -322,8 +330,8 @@ export default function TerminalTab({
   const completionApiRef = useRef(null);
   completionApiRef.current = {
     handleData(data) {
-      // 全屏程序占用屏幕时，所有按键原样转发远端，不做任何提示处理
-      if (altScreenRef.current) return false;
+      // 命令提示关闭或全屏程序占用屏幕时，所有按键原样转发远端
+      if (settingsRef.current?.completionEnabled === false || altScreenRef.current) return false;
       const list = suggestionsRef.current;
 
       // 浮层打开时，优先消费导航键，不发给远端
@@ -684,6 +692,7 @@ export default function TerminalTab({
         logWarn("term", `onClosed id=${sessionId} chunks=${outputChunks} bytes=${outputBytes}`);
         connectedRef.current = false;
         startedRef.current = false;
+        setRemoteEnv("");
         if (idleTimerRef.current) {
           clearTimeout(idleTimerRef.current);
           idleTimerRef.current = null;
@@ -748,6 +757,15 @@ export default function TerminalTab({
       // 连接成功后通过独立 exec 通道只读 /proc 获取初始目录；
       // 后续每次按 Enter 再探测一次（见 term.onData）。
       runCwdProbeRef.current();
+      // 只读探测目标机系统信息，供 AI 助手生成符合该系统的命令
+      sshProbeEnv(sessionId)
+        .then((info) => {
+          if (!aliveRef.current || !connectedRef.current) return;
+          const summary = info?.summary || "";
+          setRemoteEnv(summary);
+          logInfo("term", `env probed id=${sessionId} summary=${summary}`);
+        })
+        .catch((e) => logWarn("term", `env probe failed id=${sessionId} err=${String(e)}`));
     } catch (err) {
       clearCwdProbeTimers();
       logError("term", `doConnect failed id=${sessionId} elapsed=${Date.now() - connectStarted}ms err=${String(err)}`);
@@ -772,6 +790,7 @@ export default function TerminalTab({
     await sshDisconnect(sessionId);
     connectedRef.current = false;
     startedRef.current = false;
+    setRemoteEnv("");
     resetCompletion();
     onStatus?.("已断开", false);
   }
@@ -846,7 +865,7 @@ export default function TerminalTab({
           )}
         </div>
       )}
-      {active && connectedRef.current && (
+      {active && connectedRef.current && settings?.completionEnabled !== false && (
         <CompletionPopup
           items={suggestions}
           selectedIndex={selectedIndex}
@@ -874,6 +893,7 @@ export default function TerminalTab({
         open={aiOpen}
         settings={settings}
         cwd={cwdRef.current}
+        env={remoteEnv}
         onClose={() => setAiOpen(false)}
         onSend={sendAiCommand}
       />

@@ -4,8 +4,8 @@ import { IconPlus, IconPlay, IconStop, IconFolder, IconSettings, IconDownload } 
  * 顶部工具栏：应用的全局操作入口，纯展示组件，所有行为由父组件通过回调注入。
  *
  * 布局分左右两组：
- * - 左侧：会话生命周期操作（新建 / 连接 / 断开）
- * - 右侧：辅助面板开关（文件区 / 下载 / 设置）
+ * - 左侧：设置入口 + 会话生命周期操作（新建 / 连接 / 断开）
+ * - 右侧：辅助面板开关（文件区 / 下载）
  *
  * @param onNew            新建会话
  * @param onConnect        连接当前选中的会话
@@ -33,10 +33,9 @@ export default function Toolbar({
   return (
     <header className="toolbar">
       <div className="toolbar-left">
-        <span className="brand">
-          <span className="brand-mark">m</span>
-          <span className="brand-name">miao-shell</span>
-        </span>
+        <button className="tool-btn" onClick={onOpenSettings} title="设置">
+          <IconSettings size={15} /><span>设置</span>
+        </button>
         <span className="toolbar-divider" />
         <button className="tool-btn btn-new" onClick={onNew} title="新建会话">
           <IconPlus size={15} /><span>新建</span>
@@ -65,9 +64,6 @@ export default function Toolbar({
           <IconDownload size={14} /><span>下载</span>
           {/* 仅在进行中任务数 > 0 时渲染角标，直观提示后台有下载 */}
           {activeDownloads > 0 && <span className="download-badge">{activeDownloads}</span>}
-        </button>
-        <button className="tool-btn" onClick={onOpenSettings} title="设置">
-          <IconSettings size={15} /><span>设置</span>
         </button>
       </div>
     </header>

@@ -39,7 +39,7 @@ function isDangerous(cmd) {
  * 3. 「执行闸门」——绝不自动执行；用户点「发送到终端」才写入命令行，
  *    且仍不自动回车（与常用命令一致，保留编辑权）；危险命令需二次确认。
  */
-export default function AiAssistantModal({ open, settings, cwd, onClose, onSend }) {
+export default function AiAssistantModal({ open, settings, cwd, env, onClose, onSend }) {
   const [prompt, setPrompt] = useState("");
   const [status, setStatus] = useState("idle"); // idle | loading | done | error
   const [command, setCommand] = useState("");
@@ -90,6 +90,7 @@ export default function AiAssistantModal({ open, settings, cwd, onClose, onSend 
         model: model.model,
         prompt: prompt.trim(),
         cwd: cwd || "",
+        env: env || "",
       });
       setCommand(cmd);
       setStatus("done");
@@ -206,6 +207,7 @@ export default function AiAssistantModal({ open, settings, cwd, onClose, onSend 
             <span className="ai-model-label">使用模型</span>
             <span className="ai-model-name">{model ? model.name : "未配置"}</span>
             {cwd && <span className="ai-cwd" title={cwd}>目录: {cwd}</span>}
+            {env && <span className="ai-env" title={env}>系统: {env.split("；")[0]}</span>}
           </div>
 
           {/* 命令区常驻预留：高度固定，生成前后不撑高浮层；内容在内部滚动 */}

@@ -39,6 +39,13 @@ export const IconFolder = ({ size = 15 }) => (
   </svg>
 );
 
+export const IconFile = ({ size = 14 }) => (
+  <svg {...base(size)}>
+    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+    <path d="M14 3v5h5" />
+  </svg>
+);
+
 export const IconChevronDown = ({ size = 12 }) => (
   <svg {...base(size)}><path d="M6 9l6 6 6-6" /></svg>
 );
@@ -151,6 +158,14 @@ export const IconInfo = ({ size = 15 }) => (
   <svg {...base(size)}>
     <circle cx="12" cy="12" r="9" />
     <path d="M12 11v5M12 7.8v.2" />
+  </svg>
+);
+
+/** 文件权限（锁） */
+export const IconLock = ({ size = 13 }) => (
+  <svg {...base(size)}>
+    <rect x="4" y="10" width="16" height="11" rx="2" />
+    <path d="M8 10V7a4 4 0 0 1 8 0v3" />
   </svg>
 );
 
